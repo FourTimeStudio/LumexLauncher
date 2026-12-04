@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/mnt/c/PROJECTS/C++/LumexLauncher/build-linux/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

@@ -1,0 +1,100 @@
+name: Build LumexLauncher
+
+on:
+  push:
+    branches: [ "**" ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: lumex-linux
+            exe_pattern: build/lum*
+          - os: macos-latest
+            artifact_name: lumex-macos
+            exe_pattern: build/lum*
+          - os: windows-latest
+            artifact_name: lumex-windows
+            exe_pattern: build/Release/lum*.exe
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential g++ cmake ninja-build pkg-config libcurl4-openssl-dev zlib1g-dev libglfw3-dev libgl1-mesa-dev libwebp-dev
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew update
+          brew install cmake ninja pkg-config curl zlib glfw webp
+
+      - name: Install Windows dependencies via vcpkg
+        if: runner.os == 'Windows'
+        run: |
+          vcpkg install curl zlib glfw3 libwebp --triplet x64-windows
+
+      - name: Configure CMake (Unix)
+        if: runner.os != 'Windows'
+        env:
+          CF_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+        run: |
+          EXTRA_ARGS=()
+          if [ -n "$CF_KEY" ]; then
+            EXTRA_ARGS+=(-DLUMEX_CURSEFORGE_KEY="$CF_KEY")
+          fi
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            EXTRA_ARGS+=(
+              -DCMAKE_PREFIX_PATH="$(brew --prefix webp);$(brew --prefix curl);$(brew --prefix zlib);$(brew --prefix glfw)"
+              -DPKG_CONFIG_PATH="$(brew --prefix webp)/lib/pkgconfig;$(brew --prefix curl)/lib/pkgconfig"
+            )
+          fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "${EXTRA_ARGS[@]}"
+
+      - name: Configure CMake (Windows)
+        if: runner.os == 'Windows'
+        env:
+          CF_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+        run: |
+          $extra = @()
+          if (-not [string]::IsNullOrEmpty($env:CF_KEY)) {
+            $extra += "-DLUMEX_CURSEFORGE_KEY=$env:CF_KEY"
+          }
+          cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" @extra
+
+      - name: Build
+        run: cmake --build build --config Release -j
+
+      - name: Prepare runtime files (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cp -r lang build/lang 2>/dev/null || true
+          cp -r assets build/assets 2>/dev/null || true
+
+      - name: Prepare runtime files (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          if (Test-Path "lang") { Copy-Item "lang" -Destination "build\Release\lang" -Recurse -Force }
+          if (Test-Path "assets") { Copy-Item "assets" -Destination "build\Release\assets" -Recurse -Force }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            ${{ matrix.exe_pattern }}
+            build/lang
+            build/assets
+            build/Release/lang
+            build/Release/assets

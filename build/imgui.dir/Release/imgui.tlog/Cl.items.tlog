@@ -1,0 +1,7 @@
+C:\PROJECTS\C++\LumexLauncher\third_party\imgui\imgui.cpp;C:\PROJECTS\C++\LumexLauncher\build\imgui.dir\Release\imgui.obj
+C:\PROJECTS\C++\LumexLauncher\third_party\imgui\imgui_draw.cpp;C:\PROJECTS\C++\LumexLauncher\build\imgui.dir\Release\imgui_draw.obj
+C:\PROJECTS\C++\LumexLauncher\third_party\imgui\imgui_tables.cpp;C:\PROJECTS\C++\LumexLauncher\build\imgui.dir\Release\imgui_tables.obj
+C:\PROJECTS\C++\LumexLauncher\third_party\imgui\imgui_widgets.cpp;C:\PROJECTS\C++\LumexLauncher\build\imgui.dir\Release\imgui_widgets.obj
+C:\PROJECTS\C++\LumexLauncher\third_party\imgui\misc\imgui_stdlib.cpp;C:\PROJECTS\C++\LumexLauncher\build\imgui.dir\Release\imgui_stdlib.obj
+C:\PROJECTS\C++\LumexLauncher\third_party\imgui\backends\imgui_impl_glfw.cpp;C:\PROJECTS\C++\LumexLauncher\build\imgui.dir\Release\imgui_impl_glfw.obj
+C:\PROJECTS\C++\LumexLauncher\third_party\imgui\backends\imgui_impl_opengl3.cpp;C:\PROJECTS\C++\LumexLauncher\build\imgui.dir\Release\imgui_impl_opengl3.obj

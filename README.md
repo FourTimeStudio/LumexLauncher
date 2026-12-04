@@ -1,0 +1,84 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Lumex Launcher" width="180">
+</p>
+
+<h1 align="center">Lumex Launcher</h1>
+
+<p align="center">
+  A fast, lightweight Minecraft: Java Edition launcher written in C++17. No Qt, no Electron.<br>
+  Made by <a href="https://fourtimestudio.com">FourTimeStudio</a> · Licensed under <a href="LICENSE">GPL-3.0</a>
+</p>
+
+<p align="center">
+  <img src="docs/instances.png" alt="Lumex Launcher: instances" width="760">
+</p>
+
+## Features
+
+- **Instances**: groups, icons, notes, play time, copy, per-instance settings that override the global ones.
+- **Mod loaders**: Fabric, Quilt, Forge and NeoForge, all Minecraft versions including snapshots and old releases.
+- **Mods, resource packs and shaders**: browse Modrinth and CurseForge, choose the exact version, install required dependencies with one confirmation (or automatically, your choice), enable and disable mods, check Modrinth mods for updates, drag and drop `.jar` files.
+- **Modpacks**: import and export Modrinth `.mrpack`.
+- **Java**: downloads the right Java for each Minecraft version, or detects the ones already installed and lets you pick; memory presets.
+- **Accounts**: Microsoft sign-in (device code) and offline accounts. Upload a skin to your Microsoft account with a 3D preview, or use Ely.by skins for offline names.
+- **Worlds and screenshots**: world list with zip backups and restore, screenshot gallery.
+- **Console**: live game output with filter, per-game tabs, copy and stop.
+- **Crash notice and launch hooks**: wrapper command (for example `gamemoderun`), pre-launch and post-exit commands, environment variables.
+- **Looks**: dark and light themes, smooth animations that can be switched off, UI scale.
+- **Languages**: English and Russian, translations managed through Crowdin.
+- **Small and quick**: one native executable, software-rendered skin viewer, starts instantly.
+
+Status: tested on Windows and Linux. macOS should build but has not been tested. The project is young, so expect rough edges and please report them.
+
+## Download
+
+Release builds will appear on the [Releases](../../releases) page. Until then, build it yourself (below).
+
+## Build from source
+
+You need a C++17 compiler, CMake 3.16 or newer, libcurl, zlib, GLFW 3.3+ and OpenGL. Dear ImGui, nlohmann/json and stb_image are included in `third_party/`; libwebp is optional (WebP mod icons).
+
+```sh
+# Debian / Ubuntu
+sudo apt install build-essential cmake libcurl4-openssl-dev zlib1g-dev libglfw3-dev libwebp-dev
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/ftlauncher              # the launcher
+./build/ftl-cli                 # command-line tool: create, launch, search, ...
+ctest --test-dir build          # offline unit tests
+```
+
+On Windows use [vcpkg](https://vcpkg.io) (`curl zlib glfw3`) with Visual Studio or Ninja and the same CMake commands. The `lang/` and `assets/` folders are copied next to the executable by the build; keep them there when you move it.
+
+Your data (instances, accounts, settings) lives in `~/.local/share/LumexLauncher` on Linux and `%APPDATA%\LumexLauncher` on Windows. Use `--root DIR` to put it somewhere else.
+
+### Optional build settings
+
+| Option | Meaning |
+|---|---|
+| `-DLUMEX_CURSEFORGE_KEY=...` | Bakes a default CurseForge API key into your own build. Without it, users paste a key in Settings. **Never commit a key.** |
+
+## Setting up online features
+
+- **Microsoft sign-in**: works out of the box with the Lumex application ID. If you fork the project, register your own app in the Azure portal (personal accounts, public client flow allowed), request Minecraft API access at <https://aka.ms/AppRegInfo>, and put its ID in *Settings, Services*.
+- **CurseForge**: the CurseForge API needs a free key from <https://console.curseforge.com>. Paste it in *Settings, Services*. Modrinth needs no key.
+
+## Known limitations
+
+- Ely.by skins are shown in the launcher, but in the game they are not applied to offline accounts (that needs a skin mod or a real Ely.by login, which is not implemented yet).
+- Mod update checks work for Modrinth only; CurseForge modpacks cannot be imported yet.
+- No crash analyzer yet.
+
+The full to-do list is tracked in the issues once the repository is public. Good first areas: more languages, Linux packaging, CurseForge modpack import.
+
+## Contributing
+
+Pull requests are welcome. Please keep changes focused, run `ctest` before sending, and keep the interface text translatable: wrap visible strings in `tr("...")` and run `python3 tools/extract_strings.py` to refresh `lang/en.json`. Translators can work directly in Crowdin, see [TRANSLATING.md](TRANSLATING.md).
+
+## License
+
+Copyright (C) 2026 FourTimeStudio
+
+Lumex Launcher is free software: you can redistribute it and modify it under the terms of the GNU General Public License version 3 (see [LICENSE](LICENSE)). It is distributed without any warranty. Bundled and linked third-party components are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+Lumex Launcher is not an official Minecraft product. It is not approved by or associated with Mojang or Microsoft. "Minecraft" is a trademark of Mojang Synergies AB.

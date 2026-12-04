@@ -1,0 +1,25 @@
+Start testing: Dec 04 20:20 ╘шэы эфш  (чшьр)
+----------------------------------------------------------
+1/1 Testing: core
+1/1 Test: core
+Command: "C:/PROJECTS/C++/LumexLauncher/build/Release/ftl-tests.exe"
+Directory: C:/PROJECTS/C++/LumexLauncher/build
+"core" start time: Dec 04 20:20 ╘шэы эфш  (чшьр)
+Output:
+----------------------------------------------------------
+Системе не удается найти указанный путь.
+"true" не является внутренней или внешней
+командой, исполняемой программой или пакетным файлом.
+skip archive test (no tar)
+C:\Users\1Bend\AppData\Local\Python\pythoncore-3.15-64\python.exe: can't open file "C:\\PROJECTS\\C++\\LumexLauncher\\build\\'C:\\Users\\1Bend\\AppData\\Local\\Temp\\ftl-test-6de72494\\mk.py'": [Errno 22] Invalid argument
+skip icon entry test (no python3)
+186/186 checks passed
+<end of output>
+Test time =   0.53 sec
+----------------------------------------------------------
+Test Passed.
+"core" end time: Dec 04 20:20 ╘шэы эфш  (чшьр)
+"core" time elapsed: 00:00:00
+----------------------------------------------------------
+
+End testing: Dec 04 20:20 ╘шэы эфш  (чшьр)

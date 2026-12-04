@@ -1,0 +1,10 @@
+C:/PROJECTS/C++/LumexLauncher/build/CMakeFiles/lumcore.dir
+C:/PROJECTS/C++/LumexLauncher/build/CMakeFiles/lum-cli.dir
+C:/PROJECTS/C++/LumexLauncher/build/CMakeFiles/imgui.dir
+C:/PROJECTS/C++/LumexLauncher/build/CMakeFiles/lumlauncher.dir
+C:/PROJECTS/C++/LumexLauncher/build/CMakeFiles/lum-tests.dir
+C:/PROJECTS/C++/LumexLauncher/build/CMakeFiles/lumex_lang.dir
+C:/PROJECTS/C++/LumexLauncher/build/CMakeFiles/RUN_TESTS.dir
+C:/PROJECTS/C++/LumexLauncher/build/CMakeFiles/INSTALL.dir
+C:/PROJECTS/C++/LumexLauncher/build/CMakeFiles/ALL_BUILD.dir
+C:/PROJECTS/C++/LumexLauncher/build/CMakeFiles/ZERO_CHECK.dir
