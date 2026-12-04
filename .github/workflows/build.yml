@@ -68,11 +68,13 @@ jobs:
         env:
           CF_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
         run: |
+          $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { Split-Path (Get-Command vcpkg).Source }
+          $toolchain = Join-Path $vcpkgRoot "scripts\buildsystems\vcpkg.cmake"
           $extra = @()
           if (-not [string]::IsNullOrEmpty($env:CF_KEY)) {
             $extra += "-DLUMEX_CURSEFORGE_KEY=$env:CF_KEY"
           }
-          cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" @extra
+          cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE="$toolchain" @extra
 
       - name: Build
         run: cmake --build build --config Release -j
