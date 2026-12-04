@@ -1,8 +1,9 @@
-name: Build LumexLauncher
+name: Build & Release LumexLauncher
 
 on:
   push:
     branches: [ "**" ]
+    tags: [ "v*" ]
   pull_request:
   workflow_dispatch:
 
@@ -98,3 +99,38 @@ jobs:
             build/assets
             build/Release/lang
             build/Release/assets
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Package archives
+        run: |
+          mkdir -p release_assets
+
+          if [ -d "artifacts/lumex-linux" ]; then
+            tar -czf release_assets/lumex-linux-x86_64.tar.gz -C artifacts/lumex-linux .
+          fi
+
+          if [ -d "artifacts/lumex-macos" ]; then
+            tar -czf release_assets/lumex-macos.tar.gz -C artifacts/lumex-macos .
+          fi
+
+          if [ -d "artifacts/lumex-windows" ]; then
+            (cd artifacts/lumex-windows && zip -r ../../release_assets/lumex-windows-x64.zip .)
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_assets/*
+          generate_release_notes: true
