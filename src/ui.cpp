@@ -19,6 +19,7 @@
 #include "imgui_stdlib.h"
 #include "iconcache.hpp"
 #include "crash.hpp"
+#include "theme.hpp"
 #include "updater.hpp"
 #include "i18n.hpp"
 #include "java.hpp"
@@ -398,23 +399,16 @@ ImU32 with_alpha(ImU32 c, float k) {
   return (c & 0x00FFFFFF) | (a << 24);
 }
 namespace pal {
-// Strictly grayscale in both themes: the only colour in the launcher is content (skins, mod icons).
-// Values are runtime so the theme can cross-fade; they are refreshed by step().
+// The palette is computed from the active theme (see theme.hpp). Values are runtime so a theme change can cross-fade.
 uint32_t bg, side, panel, panel2, panel3, border, text, dim, accent, accentHi, accentLo, danger, warn, blue, ink,
     mute, soft, faint, mid, strong, disabled, hoverBtn, activeBtn, frameActive, scrollHover, plot, glyphBright, glyphMid, glyph90, ov;
-struct Slot { uint32_t* v; uint32_t dark, light; };
-Slot slots[] = {
-    {&bg, 0x101010, 0xf3f3f3},        {&side, 0x151515, 0xe9e9e9},       {&panel, 0x1a1a1a, 0xfbfbfb},
-    {&panel2, 0x222222, 0xe4e4e4},    {&panel3, 0x2c2c2c, 0xd9d9d9},     {&border, 0x363636, 0xc6c6c6},
-    {&text, 0xe8e8e8, 0x1c1c1c},      {&dim, 0x8e8e8e, 0x707070},        {&accent, 0xececec, 0x232323},
-    {&accentHi, 0xffffff, 0x000000},  {&accentLo, 0xc4c4c4, 0x4a4a4a},   {&danger, 0xdcdcdc, 0x2a2a2a},
-    {&warn, 0xd0d0d0, 0x3a3a3a},      {&blue, 0xa6a6a6, 0x5a5a5a},       {&ink, 0x101010, 0xf3f3f3},
-    {&mute, 0xbcbcbc, 0x555555},      {&soft, 0xb4b4b4, 0x5e5e5e},       {&faint, 0x4a4a4a, 0xc2c2c2},
-    {&mid, 0x6a6a6a, 0x9c9c9c},       {&strong, 0x8a8a8a, 0x7c7c7c},     {&disabled, 0x5a5a5a, 0xa6a6a6},
-    {&hoverBtn, 0x363636, 0xd0d0d0},  {&activeBtn, 0x424242, 0xc4c4c4},  {&frameActive, 0x343434, 0xd4d4d4},
-    {&scrollHover, 0x444444, 0xbababa}, {&plot, 0xd8d8d8, 0x303030},     {&glyphBright, 0xd0d0d0, 0x303030},
-    {&glyphMid, 0xc8c8c8, 0x3a3a3a},  {&glyph90, 0x909090, 0x727272},    {&ov, 0xffffff, 0x000000}};
-float mix = 0.f, target = 0.f;   // 0 = dark, 1 = light
+// Same order as the slots in theme.cpp.
+uint32_t* const ptrs[] = {&bg, &side, &panel, &panel2, &panel3, &border, &text, &dim, &accent, &accentHi, &accentLo, &danger, &warn, &blue, &ink,
+                          &mute, &soft, &faint, &mid, &strong, &disabled, &hoverBtn, &activeBtn, &frameActive, &scrollHover, &plot, &glyphBright, &glyphMid, &glyph90, &ov};
+constexpr size_t kCount = sizeof(ptrs) / sizeof(ptrs[0]);
+uint32_t from[kCount], to[kCount];
+float mix = 1.f;          // 0 = `from`, 1 = `to`
+std::string sig;          // what the current palette was built from (theme id + revision)
 uint32_t lerp(uint32_t a, uint32_t b, float t) {
   auto ch = [&](int sh) {
     float x = (float)((a >> sh) & 255), y = (float)((b >> sh) & 255);
@@ -422,20 +416,42 @@ uint32_t lerp(uint32_t a, uint32_t b, float t) {
   };
   return (ch(16) << 16) | (ch(8) << 8) | ch(0);
 }
-void apply_mix() { for (auto& s : slots) *s.v = lerp(s.dark, s.light, mix); }
-// Moves towards the target theme; returns true while the palette changed this frame.
+void apply_mix() { for (size_t i = 0; i < kCount; i++) *ptrs[i] = lerp(from[i], to[i], mix); }
+// Switches to a new palette, fading from the colours on screen when `animate` is set.
+void set_target(const std::vector<uint32_t>& p, bool animate) {
+  for (size_t i = 0; i < kCount && i < p.size(); i++) { from[i] = animate ? *ptrs[i] : p[i]; to[i] = p[i]; }
+  mix = animate ? 0.f : 1.f;
+  apply_mix();
+}
+// Moves towards the target palette; returns true while the palette changed this frame.
 bool step(float dt, bool animate) {
-  if (mix == target) return false;
-  if (!animate) mix = target;
-  else {
-    float d = dt * 4.5f;
-    mix = mix < target ? std::min(target, mix + d) : std::max(target, mix - d);
-  }
+  if (mix >= 1.f) return false;
+  mix = animate ? std::min(1.f, mix + dt * 4.5f) : 1.f;
   apply_mix();
   return true;
 }
-bool init_once = (apply_mix(), true);
+bool init_once = (set_target(base_palette(false), false), true);
 }  // namespace pal
+
+// ---------------- themes ----------------
+std::vector<Theme> g_themes;
+int g_themesRev = 0;
+void reload_themes() {
+  g_themes = builtin_themes();
+  for (auto& u : load_user_themes(paths().root / "themes")) g_themes.push_back(u);
+  g_themesRev++;
+}
+const Theme& find_theme(const std::string& id) {
+  if (g_themes.empty()) reload_themes();
+  for (auto& t : g_themes) if (t.id == id) return t;
+  return g_themes[0];
+}
+struct ThemeEdit {
+  bool active = false, advanced = false;
+  Theme t;
+  int rev = 0;
+  std::string err;
+} g_tedit;
 // ---------------- animation helpers ----------------
 bool g_animLive = false;   // true while something is still moving -> keep redrawing
 std::unordered_map<ImGuiID, float> g_anim;
@@ -1193,7 +1209,7 @@ void draw_toolbar() {
   float pw = tw + 62, ph = 40;
   ImVec2 pp(ImGui::GetWindowPos().x + w - pw - 12, ImGui::GetWindowPos().y + 11);
   {
-    bool light = global_settings().theme == "light";
+    bool light = find_theme(global_settings().theme).light;
     ImVec2 tp(pp.x - 46, pp.y + 2);
     ImGui::SetCursorScreenPos(tp);
     ImGui::InvisibleButton("themebtn", ImVec2(36, 36));
@@ -1745,26 +1761,42 @@ void open_versions(const Instance& inst, ModSource src, ContentType ct, const st
 void draw_versions_dialog() {
   if (g_ver.wantOpen) { ImGui::OpenPopup(tr("Choose version")); g_ver.wantOpen = false; g_ver.open = true; }
   if (!g_ver.open) return;
-  ImGui::SetNextWindowSize(ImVec2(640, 0), ImGuiCond_Appearing);
-  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  // Fixed size and position: the dialog must not jump or grow when the version list arrives.
+  ImVec2 vp = ImGui::GetMainViewport()->Size;
+  ImGui::SetNextWindowSize(ImVec2(std::min(700.f, vp.x - 40.f), std::min(580.f, vp.y - 40.f)), ImGuiCond_Always);
+  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 16));
   bool open = true;
-  if (!ImGui::BeginPopupModal(tr("Choose version"), &open, ImGuiWindowFlags_AlwaysAutoResize)) { if (!open) g_ver.open = false; return; }
+  bool shown = ImGui::BeginPopupModal(tr("Choose version"), &open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+  ImGui::PopStyleVar();
+  if (!shown) { if (!open) g_ver.open = false; return; }
   std::vector<ModVersion> vs; std::string err; bool loading;
   {
     std::lock_guard<std::mutex> l(g_ver.sh->m);
     vs = g_ver.sh->versions; err = g_ver.sh->err; loading = g_ver.sh->loading;
   }
-  ImGui::Text(tr("%s"), g_ver.title.c_str());
+  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.2f);
+  ImGui::TextUnformatted(ellipsize(g_ver.title, ImGui::GetContentRegionAvail().x).c_str());
+  ImGui::PopFont();
   ImGui::TextDisabled(tr("for %s %s"), g_ver.inst.mcVersion.c_str(), loader_label(g_ver.inst.loader));
+  ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(tr("Show beta / alpha")).x - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemInnerSpacing.x);
   ImGui::Checkbox(tr("Show beta / alpha"), &g_ver.showAll);
+  ImGui::Spacing();
   std::vector<int> idx;
   for (int i = 0; i < (int)vs.size(); i++) if (g_ver.showAll || vs[i].type == "release") idx.push_back(i);
   if (idx.empty() && !vs.empty()) for (int i = 0; i < (int)vs.size(); i++) idx.push_back(i);   // only pre-releases exist
   if (g_ver.sel >= (int)idx.size()) g_ver.sel = 0;
-  if (loading) ImGui::TextDisabled("%s", tr("Loading versions..."));
-  else if (!err.empty()) ImGui::TextWrapped(tr("Could not load versions: %s"), err.c_str());
-  else if (vs.empty()) ImGui::TextDisabled("%s", tr("No compatible versions for this instance."));
-  if (!idx.empty() && ImGui::BeginTable("vers", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit, ImVec2(0, 260))) {
+  const float footerH = 112.f + 34.f + ImGui::GetStyle().ItemSpacing.y * 4.f + ImGui::GetStyle().WindowPadding.y + 6.f;   // dependencies panel + buttons
+  const float listH = std::max(120.f, ImGui::GetContentRegionAvail().y - footerH);
+  if (idx.empty()) {
+    ImGui::BeginChild("verempty", ImVec2(0, listH), ImGuiChildFlags_Borders);
+    ImGui::Spacing();
+    if (loading) ImGui::TextDisabled("%s", tr("Loading versions..."));
+    else if (!err.empty()) ImGui::TextWrapped(tr("Could not load versions: %s"), err.c_str());
+    else ImGui::TextDisabled("%s", tr("No compatible versions for this instance."));
+    ImGui::EndChild();
+  }
+  if (!idx.empty() && ImGui::BeginTable("vers", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersOuter, ImVec2(0, listH))) {
     ImGui::TableSetupColumn(tr("Version"), ImGuiTableColumnFlags_WidthStretch);
     ImGui::TableSetupColumn(tr("Type"), ImGuiTableColumnFlags_WidthFixed, 70);
     ImGui::TableSetupColumn(tr("Date"), ImGuiTableColumnFlags_WidthFixed, 90);
@@ -1787,6 +1819,8 @@ void draw_versions_dialog() {
   const ModVersion* cur = idx.empty() ? nullptr : &vs[idx[g_ver.sel]];
   std::vector<std::string> missing;
   if (cur) for (auto& d : cur->file.requiredDeps) if (!g_ver.have.count(d) && d != g_ver.id) missing.push_back(d);
+  ImGui::Spacing();
+  ImGui::BeginChild("verdeps", ImVec2(0, 112.f), ImGuiChildFlags_Borders);
   if (cur && !missing.empty()) {
     std::vector<std::string> ask;
     {
@@ -1801,7 +1835,6 @@ void draw_versions_dialog() {
         for (auto& [k, v] : r) sh->titles[k] = v;
       }).detach();
     }
-    ImGui::Spacing();
     ImGui::Checkbox(tr("Also install required dependencies"), &g_ver.deps);
     std::lock_guard<std::mutex> l(g_ver.sh->m);
     for (auto& d : missing) {
@@ -1809,13 +1842,18 @@ void draw_versions_dialog() {
       ImGui::BulletText(tr("%s"), it != g_ver.sh->titles.end() && !it->second.empty() ? it->second.c_str() : d.c_str());
     }
   } else if (cur) {
-    ImGui::Spacing();
     ImGui::TextDisabled("%s", cur->file.requiredDeps.empty() ? tr("No required dependencies.") : tr("Required dependencies are already installed."));
   }
+  ImGui::EndChild();
   ImGui::Spacing();
   bool bad = !cur;
+  {
+    float bw = 120.f + 100.f + ImGui::GetStyle().ItemSpacing.x;
+    float x = ImGui::GetContentRegionMax().x - bw;
+    if (x > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(x);
+  }
   if (bad) ImGui::BeginDisabled();
-  if (accent_button(tr("Install"), ImVec2(120, 32))) {
+  if (accent_button(tr("Install"), ImVec2(120, 34))) {
     Instance copy = g_ver.inst; ModSource src = g_ver.src; ContentType ct = g_ver.ct;
     std::string id = g_ver.id, key = g_ver.key, title = g_ver.title + " " + cur->number;
     ModFile file = cur->file; bool deps = g_ver.deps && !missing.empty();
@@ -1828,7 +1866,7 @@ void draw_versions_dialog() {
   }
   if (bad) ImGui::EndDisabled();
   ImGui::SameLine();
-  if (fit_button(tr("Cancel"), ImVec2(100, 32))) { g_ver.open = false; ImGui::CloseCurrentPopup(); }
+  if (fit_button(tr("Cancel"), ImVec2(100, 34))) { g_ver.open = false; ImGui::CloseCurrentPopup(); }
   if (!open) g_ver.open = false;
   ImGui::EndPopup();
 }
@@ -3031,98 +3069,303 @@ void draw_console_page() {
 }
 
 // ---------- global settings ----------
+// ---------- settings ----------
+bool color_edit(const char* label, uint32_t& c) {
+  float f[3] = {((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f};
+  if (!ImGui::ColorEdit3(label, f, ImGuiColorEditFlags_DisplayHex | ImGuiColorEditFlags_NoAlpha | ImGuiColorEditFlags_InputRGB)) return false;
+  auto q = [](float v) { return (uint32_t)std::clamp((int)std::lround(v * 255.f), 0, 255); };
+  c = (q(f[0]) << 16) | (q(f[1]) << 8) | q(f[2]);
+  return true;
+}
+
+void start_theme_edit(const Theme& from, bool isNew) {
+  g_tedit = ThemeEdit();
+  g_tedit.active = true;
+  g_tedit.t = from;
+  g_tedit.t.builtin = false; g_tedit.t.raw = false;
+  if (isNew) { g_tedit.t.id.clear(); g_tedit.t.name = from.name + " " + tr("copy"); }
+  if (from.raw) g_tedit.t.over.clear();
+  g_tedit.rev = 1;
+}
+
+void select_theme(const std::string& id) { global_settings().theme = id; g_settingsDirty = true; }
+
+// A card per theme: its own background, text and accent colours, so the choice is visible before it is made.
+bool theme_card(const Theme& t, const std::vector<uint32_t>& p, bool selected, float w) {
+  const float h = 62.f;
+  ImGui::PushID(t.id.c_str());
+  ImVec2 pos = ImGui::GetCursorScreenPos();
+  bool clicked = ImGui::InvisibleButton("card", ImVec2(w, h));
+  bool hov = ImGui::IsItemHovered();
+  float hv = anim_hover(hov);
+  ImDrawList* dl = ImGui::GetWindowDrawList();
+  ImVec2 b = pos + ImVec2(w, h);
+  dl->AddRectFilled(pos, b, col32(p[0]), 7.f);
+  dl->AddRect(pos, b, selected ? col32(pal::accentHi) : mix32(pal::border, pal::mute, hv), 7.f, 0, selected ? 2.f : 1.f);
+  dl->AddRectFilled(pos + ImVec2(8, 8), pos + ImVec2(w - 8, 24), col32(p[2]), 4.f);
+  dl->AddText(pos + ImVec2(13, 8), col32(p[6]), ellipsize(t.name, w - 26).c_str());
+  const float cy = pos.y + h - 17.f;
+  for (int k = 0; k < 3; k++) dl->AddCircleFilled(ImVec2(pos.x + 18 + k * 20, cy), 7.f, col32(k == 0 ? p[6] : k == 1 ? p[8] : p[4]));
+  dl->AddCircle(ImVec2(pos.x + 18 + 2 * 20, cy), 7.f, col32(p[5]), 0, 1.f);
+  if (selected) dl->AddText(ImVec2(b.x - 22, cy - 8), col32(p[8]), "*");
+  ImGui::PopID();
+  return clicked;
+}
+
+void draw_theme_editor(bool& ch) {
+  auto& e = g_tedit;
+  bool changed = false;
+  begin_panel("tedit");
+  ImGui::TextDisabled("%s", tr("The page is showing your theme live. Save it to keep it, or Cancel to go back."));
+  ImGui::Spacing();
+  bool nameOk = !trim(e.t.name).empty();
+  if (!nameOk) ImGui::BeginDisabled();
+  if (accent_button(tr("Save theme"), ImVec2(130, 32))) {
+    Theme t = e.t; t.name = trim(t.name);
+    std::string err, id = save_user_theme(paths().root / "themes", t, &err);
+    if (id.empty()) e.err = err;
+    else {
+      reload_themes();
+      select_theme(id);
+      e = ThemeEdit();
+      ch = true;
+      toast(tr("Theme saved."));
+    }
+  }
+  if (!nameOk) ImGui::EndDisabled();
+  ImGui::SameLine();
+  if (fit_button(tr("Cancel"), ImVec2(100, 32))) e = ThemeEdit();
+  ImGui::SameLine();
+  if (ghost_button(tr("Copy theme code"))) { ImGui::SetClipboardText(theme_to_json(e.t).dump(2).c_str()); toast(tr("Theme code copied. Send it to a friend: they can import it from the clipboard.")); }
+  if (!e.err.empty()) { ImGui::TextColored(col(pal::warn), "%s", e.err.c_str()); ImGui::Spacing(); }
+  ImGui::Spacing();
+  ImGui::SetNextItemWidth(260);
+  if (ImGui::InputText(tr("Name"), &e.t.name)) changed = true;
+  int base = e.t.light ? 1 : 0;
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(tr("Based on"));
+  ImGui::SameLine(); if (ImGui::RadioButton(tr("Dark"), base == 0)) { e.t.light = false; changed = true; }
+  ImGui::SameLine(); if (ImGui::RadioButton(tr("Light"), base == 1)) { e.t.light = true; changed = true; }
+  help(tr("Decides how the shades between background and text are laid out (panels brighter or darker than the page)."));
+  ImGui::Spacing();
+  ImGui::SetNextItemWidth(220); changed |= color_edit(tr("Background"), e.t.bg);
+  ImGui::SetNextItemWidth(220); changed |= color_edit(tr("Text"), e.t.text);
+  ImGui::SetNextItemWidth(220); changed |= color_edit(tr("Accent"), e.t.accent);
+  help(tr("Buttons, selection and highlights. All other colours are derived from these three."));
+  ImGui::Spacing();
+  ImGui::Checkbox(tr("Fine-tune every colour"), &e.advanced);
+  if (e.advanced) {
+    auto pal_now = compute_palette(e.t);
+    ImGui::BeginChild("tadv", ImVec2(0, 230), ImGuiChildFlags_Borders);
+    for (size_t i = 0; i < theme_slot_count(); i++) {
+      if (i == 0 || i == 6 || i == 8) continue;   // background, text, accent: edited above
+      std::string name = theme_slot_name(i);
+      ImGui::PushID((int)i);
+      uint32_t c = pal_now[i];
+      ImGui::SetNextItemWidth(180);
+      if (color_edit(("##c" + name).c_str(), c)) { e.t.over[name] = c; changed = true; }
+      ImGui::SameLine();
+      bool ov = e.t.over.count(name) > 0;
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted(name.c_str());
+      if (ov) { ImGui::SameLine(); if (ghost_button(tr("Reset"))) { e.t.over.erase(name); changed = true; } }
+      ImGui::PopID();
+    }
+    ImGui::EndChild();
+  }
+  if (changed) { e.rev++; e.err.clear(); }
+  ImGui::Spacing();
+  end_panel();
+}
+
+void draw_theme_section(bool& ch) {
+  auto& g = global_settings();
+  static int cachedRev = -1;
+  static std::vector<std::vector<uint32_t>> pals;
+  if (cachedRev != g_themesRev) { pals.clear(); for (auto& t : g_themes) pals.push_back(compute_palette(t)); cachedRev = g_themesRev; }
+  const bool editing = g_tedit.active;
+  if (editing) ImGui::BeginDisabled();
+  const float gap = 10.f, cardW = 150.f;
+  float avail = ImGui::GetContentRegionAvail().x;
+  int perRow = std::max(1, (int)((avail + gap) / (cardW + gap)));
+  int n = 0;
+  for (size_t i = 0; i < g_themes.size() && i < pals.size(); i++) {
+    if (n % perRow) ImGui::SameLine(0, gap);
+    if (theme_card(g_themes[i], pals[i], g.theme == g_themes[i].id, cardW)) { select_theme(g_themes[i].id); ch = true; }
+    n++;
+  }
+  ImGui::Spacing();
+  const Theme& cur = find_theme(g.theme);
+  const bool user = !cur.builtin;
+  if (fit_button(tr("New theme from this one"))) start_theme_edit(cur, true);
+  if (user) { ImGui::SameLine(); if (fit_button(tr("Edit"))) start_theme_edit(cur, false); }
+  if (user) {
+    ImGui::SameLine();
+    if (danger_button(tr("Delete"))) { delete_user_theme(paths().root / "themes", cur.id); select_theme("dark"); reload_themes(); ch = true; }
+  }
+  ImGui::SameLine();
+  if (ghost_button(tr("Import from clipboard"))) {
+    const char* clip = ImGui::GetClipboardText();
+    json j = json::parse(clip ? clip : "", nullptr, false);
+    Theme t; std::string err;
+    if (j.is_discarded()) err = "the clipboard does not contain a theme";
+    else if (theme_from_json(j, t, &err)) {
+      std::string id = save_user_theme(paths().root / "themes", t, &err);
+      if (!id.empty()) { reload_themes(); select_theme(id); ch = true; toast(trs("Imported theme \"%s\".", t.name)); err.clear(); }
+    }
+    if (!err.empty()) toast(trs("Cannot import the theme: %s", err));
+  }
+  ImGui::SameLine();
+  if (ghost_button(tr("Open themes folder"))) { std::error_code ec; fs::create_directories(paths().root / "themes", ec); open_folder(paths().root / "themes"); }
+  if (editing) ImGui::EndDisabled();
+  if (editing) { ImGui::Spacing(); draw_theme_editor(ch); }
+  else help(tr("Your own themes are small .json files in the themes folder; share them as files or with the clipboard buttons."));
+}
+
+enum class SetTab { General, Java, Game, Mods, Appearance, Online };
+SetTab g_setTab = SetTab::General;
+
 void draw_settings_page() {
   auto& g = global_settings();
   bool ch = false;
   title(tr("Settings"));
-  ImGui::Dummy(ImVec2(0, 2));
+  ImGui::Dummy(ImVec2(0, 6));
+
+  struct Entry { SetTab tab; const char* label; };
+  const Entry entries[] = {{SetTab::General, tr("General")}, {SetTab::Java, tr("Java and memory")}, {SetTab::Game, tr("Game")},
+                           {SetTab::Mods, tr("Versions and mods")}, {SetTab::Appearance, tr("Appearance")}, {SetTab::Online, tr("Online and data")}};
+  float navW = 190.f;
+  for (auto& e : entries) navW = std::max(navW, ImGui::CalcTextSize(e.label).x + 44.f);
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, col(pal::side));
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.f);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 10));
+  ImGui::BeginChild("setnav", ImVec2(navW, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
+  ImGui::PopStyleVar(2);
+  ImGui::PopStyleColor();
+  ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.f, 0.5f));
+  ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 4));
+  for (auto& e : entries) {
+    ImGui::PushID((int)e.tab);
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    bool sel = g_setTab == e.tab;
+    if (ImGui::Selectable(("   " + std::string(e.label) + "##nav").c_str(), sel, 0, ImVec2(0, 36))) g_setTab = e.tab;
+    if (sel) ImGui::GetWindowDrawList()->AddRectFilled(pos + ImVec2(0, 8), pos + ImVec2(3, 28), col32(pal::accent), 2.f);
+    ImGui::PopID();
+  }
+  ImGui::PopStyleVar(2);
+  ImGui::EndChild();
+  ImGui::SameLine(0, 18);
   ImGui::BeginChild("gs", ImVec2(0, 0));
-  section(tr("Java"));
-  ch |= ImGui::Checkbox(tr("Manage Java automatically (download the version each Minecraft needs)"), &g.autoJava);
-  if (!g.autoJava) {
-    ImGui::SetNextItemWidth(420); ch |= ImGui::InputText(tr("Java executable"), &g.javaPath);
-    ImGui::SameLine();
-    if (fit_button(tr("Detect..."))) open_java_picker([](const std::string& p) { global_settings().javaPath = p; g_settingsDirty = true; });
-  }
-  section(tr("Memory"));
-  ImGui::SetNextItemWidth(320); ch |= ImGui::SliderInt(tr("Minimum"), &g.minMemMB, 256, 32768, "%d MB", ImGuiSliderFlags_Logarithmic);
-  ImGui::SetNextItemWidth(320); ch |= ImGui::SliderInt(tr("Maximum"), &g.maxMemMB, 256, 32768, "%d MB", ImGuiSliderFlags_Logarithmic);
-  {
-    static int ram = system_ram_mb();
-    ImGui::TextDisabled("%s", tr("Presets:"));
-    for (int gb : {2, 4, 6, 8}) {
-      ImGui::SameLine();
-      char b[16]; snprintf(b, sizeof b, "%d GB", gb);
-      if (ImGui::SmallButton(b)) { g.maxMemMB = gb * 1024; g.minMemMB = std::min(g.minMemMB, g.maxMemMB); ch = true; }
-    }
-    ImGui::SameLine();
-    int sug = suggested_max_mem_mb(ram);
-    char b[48]; snprintf(b, sizeof b, "Auto (%d MB)", sug);
-    if (ImGui::SmallButton(b)) { g.maxMemMB = sug; g.minMemMB = std::min(g.minMemMB, sug); ch = true; }
-    if (ram > 0) ImGui::TextDisabled(tr("This computer has %d MB of RAM. Auto uses a quarter of it (2 to 8 GB)."), ram);
-  }
-  section(tr("Window"));
-  ImGui::SetNextItemWidth(120); ch |= ImGui::InputInt(tr("Width"), &g.width, 0, 0);
-  ImGui::SameLine(); ImGui::SetNextItemWidth(120); ch |= ImGui::InputInt(tr("Height"), &g.height, 0, 0);
-  ImGui::SameLine(); ch |= ImGui::Checkbox(tr("Fullscreen"), &g.fullscreen);
-  section(tr("Arguments"));
-  ImGui::SetNextItemWidth(520); ch |= ImGui::InputText(tr("JVM arguments"), &g.jvmArgs);
-  ImGui::SetNextItemWidth(520); ch |= ImGui::InputText(tr("Game arguments"), &g.gameArgs);
-  section(tr("Hooks & environment"));
-  ImGui::SetNextItemWidth(520); ch |= ImGui::InputText(tr("Wrapper command"), &g.wrapper);
-  ImGui::SetNextItemWidth(520); ch |= ImGui::InputText(tr("Pre-launch command"), &g.preLaunch);
-  ImGui::SetNextItemWidth(520); ch |= ImGui::InputText(tr("Post-exit command"), &g.postExit);
-  ch |= ImGui::InputTextMultiline(tr("Environment (KEY=VALUE per line)"), &g.envVars, ImVec2(520, 70));
-  section(tr("Launcher"));
-  ch |= ImGui::Checkbox(tr("Open console when the game starts"), &g.showConsoleOnLaunch);
-  ch |= ImGui::Checkbox(tr("Minimize launcher while the game runs"), &g.minimizeOnLaunch);
-  ImGui::SetNextItemWidth(120); ch |= ImGui::SliderInt(tr("Download threads"), &g.downloadThreads, 1, 32);
-  ch |= ImGui::Checkbox(tr("Show snapshots when creating instances"), &g.showSnapshots);
-  ch |= ImGui::Checkbox(tr("Show old alpha/beta versions"), &g.showOldVersions);
-  ch |= ImGui::Checkbox(tr("Check for launcher updates on start"), &g.checkUpdates);
-  ImGui::AlignTextToFramePadding();
-  ImGui::TextDisabled("%s", trs("Version %s", kAppVersion).c_str());
-  ImGui::SameLine();
-  if (g_upd.checking) ImGui::BeginDisabled();
-  if (fit_button(tr("Check now"))) check_launcher_update(true);
-  if (g_upd.checking) ImGui::EndDisabled();
-  if (g_upd.info.available) { ImGui::SameLine(); if (fit_button(tr("Update available"))) g_upd.wantOpen = true; }
-  section(tr("Services"));
-  ch |= ImGui::Checkbox(tr("Look up Ely.by skins for offline accounts"), &g.elyBySkins);
-  section(tr("Appearance"));
-  {
-    static std::vector<Language> langs = i18n_available(i18n_dirs());
-    std::string curName = g.language.empty() ? std::string(tr("System default")) : g.language;
-    for (auto& l : langs) if (l.code == g.language) curName = l.name;
-    ImGui::SetNextItemWidth(220);
-    if (ImGui::BeginCombo(tr("Language"), curName.c_str())) {
-      if (ImGui::Selectable(tr("System default"), g.language.empty())) {
-        g.language.clear(); i18n_set(system_language(), i18n_dirs()); ch = true;
-      }
-      for (auto& l : langs)
-        if (ImGui::Selectable((l.name + "##lang" + l.code).c_str(), l.code == g.language)) {
-          g.language = l.code; i18n_set(l.code, i18n_dirs()); ch = true;
+  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.25f);
+  for (auto& e : entries) if (e.tab == g_setTab) ImGui::TextUnformatted(e.label);
+  ImGui::PopFont();
+
+  switch (g_setTab) {
+    case SetTab::General: {
+      section(tr("Launcher"));
+      ch |= ImGui::Checkbox(tr("Open console when the game starts"), &g.showConsoleOnLaunch);
+      ch |= ImGui::Checkbox(tr("Minimize launcher while the game runs"), &g.minimizeOnLaunch);
+      ImGui::SetNextItemWidth(160); ch |= ImGui::SliderInt(tr("Download threads"), &g.downloadThreads, 1, 32);
+      section(tr("Language"));
+      static std::vector<Language> langs = i18n_available(i18n_dirs());
+      std::string curName = g.language.empty() ? std::string(tr("System default")) : g.language;
+      for (auto& l : langs) if (l.code == g.language) curName = l.name;
+      ImGui::SetNextItemWidth(240);
+      if (ImGui::BeginCombo(tr("Language"), curName.c_str())) {
+        if (ImGui::Selectable(tr("System default"), g.language.empty())) {
+          g.language.clear(); i18n_set(system_language(), i18n_dirs()); ch = true;
         }
-      ImGui::EndCombo();
+        for (auto& l : langs)
+          if (ImGui::Selectable((l.name + "##lang" + l.code).c_str(), l.code == g.language)) {
+            g.language = l.code; i18n_set(l.code, i18n_dirs()); ch = true;
+          }
+        ImGui::EndCombo();
+      }
+      help(tr("Translations are community-made. Missing text stays in English."));
+      break;
     }
-    help(tr("Translations are community-made. Missing text stays in English."));
+    case SetTab::Java: {
+      section(tr("Java"));
+      ch |= ImGui::Checkbox(tr("Manage Java automatically (download the version each Minecraft needs)"), &g.autoJava);
+      if (!g.autoJava) {
+        ImGui::SetNextItemWidth(420); ch |= ImGui::InputText(tr("Java executable"), &g.javaPath);
+        ImGui::SameLine();
+        if (fit_button(tr("Detect..."))) open_java_picker([](const std::string& p) { global_settings().javaPath = p; g_settingsDirty = true; });
+      }
+      section(tr("Memory"));
+      ImGui::SetNextItemWidth(320); ch |= ImGui::SliderInt(tr("Minimum"), &g.minMemMB, 256, 32768, "%d MB", ImGuiSliderFlags_Logarithmic);
+      ImGui::SetNextItemWidth(320); ch |= ImGui::SliderInt(tr("Maximum"), &g.maxMemMB, 256, 32768, "%d MB", ImGuiSliderFlags_Logarithmic);
+      static int ram = system_ram_mb();
+      ImGui::TextDisabled("%s", tr("Presets:"));
+      for (int gb : {2, 4, 6, 8}) {
+        ImGui::SameLine();
+        char b[16]; snprintf(b, sizeof b, "%d GB", gb);
+        if (ImGui::SmallButton(b)) { g.maxMemMB = gb * 1024; g.minMemMB = std::min(g.minMemMB, g.maxMemMB); ch = true; }
+      }
+      ImGui::SameLine();
+      int sug = suggested_max_mem_mb(ram);
+      char b[48]; snprintf(b, sizeof b, "Auto (%d MB)", sug);
+      if (ImGui::SmallButton(b)) { g.maxMemMB = sug; g.minMemMB = std::min(g.minMemMB, sug); ch = true; }
+      if (ram > 0) ImGui::TextDisabled(tr("This computer has %d MB of RAM. Auto uses a quarter of it (2 to 8 GB)."), ram);
+      break;
+    }
+    case SetTab::Game: {
+      section(tr("Window"));
+      ImGui::SetNextItemWidth(120); ch |= ImGui::InputInt(tr("Width"), &g.width, 0, 0);
+      ImGui::SameLine(); ImGui::SetNextItemWidth(120); ch |= ImGui::InputInt(tr("Height"), &g.height, 0, 0);
+      ImGui::SameLine(); ch |= ImGui::Checkbox(tr("Fullscreen"), &g.fullscreen);
+      section(tr("Arguments"));
+      ImGui::SetNextItemWidth(520); ch |= ImGui::InputText(tr("JVM arguments"), &g.jvmArgs);
+      ImGui::SetNextItemWidth(520); ch |= ImGui::InputText(tr("Game arguments"), &g.gameArgs);
+      section(tr("Hooks & environment"));
+      ImGui::SetNextItemWidth(520); ch |= ImGui::InputText(tr("Wrapper command"), &g.wrapper);
+      ImGui::SetNextItemWidth(520); ch |= ImGui::InputText(tr("Pre-launch command"), &g.preLaunch);
+      ImGui::SetNextItemWidth(520); ch |= ImGui::InputText(tr("Post-exit command"), &g.postExit);
+      ch |= ImGui::InputTextMultiline(tr("Environment (KEY=VALUE per line)"), &g.envVars, ImVec2(520, 90));
+      break;
+    }
+    case SetTab::Mods: {
+      section(tr("Game versions"));
+      ch |= ImGui::Checkbox(tr("Show snapshots when creating instances"), &g.showSnapshots);
+      ch |= ImGui::Checkbox(tr("Show old alpha/beta versions"), &g.showOldVersions);
+      section(tr("Mods"));
+      ch |= ImGui::Checkbox(tr("Install mod dependencies without asking"), &g.autoInstallDeps);
+      help(tr("Off: installing a mod opens a dialog where you pick the version and confirm its required dependencies."));
+      break;
+    }
+    case SetTab::Appearance: {
+      section(tr("Theme"));
+      draw_theme_section(ch);
+      section(tr("Interface"));
+      ch |= ImGui::Checkbox(tr("Animations"), &g.animations);
+      help(tr("Smooth hover effects, page transitions and theme fade."));
+      ImGui::SetNextItemWidth(220);
+      if (ImGui::SliderFloat(tr("UI scale"), &g.uiScale, 0.75f, 2.0f, "%.2f")) { ImGui::GetStyle().FontScaleMain = g.uiScale; ch = true; }
+      break;
+    }
+    case SetTab::Online: {
+      section(tr("Services"));
+      ch |= ImGui::Checkbox(tr("Look up Ely.by skins for offline accounts"), &g.elyBySkins);
+      section(tr("Updates"));
+      ch |= ImGui::Checkbox(tr("Check for launcher updates on start"), &g.checkUpdates);
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextDisabled("%s", trs("Version %s", kAppVersion).c_str());
+      ImGui::SameLine();
+      if (g_upd.checking) ImGui::BeginDisabled();
+      if (fit_button(tr("Check now"))) check_launcher_update(true);
+      if (g_upd.checking) ImGui::EndDisabled();
+      if (g_upd.info.available) { ImGui::SameLine(); if (fit_button(tr("Update available"))) g_upd.wantOpen = true; }
+      section(tr("Data"));
+      ImGui::Text(tr("Data folder: %s"), paths().root.string().c_str());
+      ImGui::SameLine();
+      if (ImGui::SmallButton(tr("Open"))) open_folder(paths().root);
+      ImGui::Spacing();
+      ImGui::PushTextWrapPos();
+      ImGui::TextDisabled("%s", tr("Accounts (including Microsoft refresh tokens) are stored in accounts.json in the data folder, readable only by you."));
+      ImGui::PopTextWrapPos();
+      break;
+    }
   }
-  const char* themes[] = {"dark", "light"};
-  int ti = g.theme == "light" ? 1 : 0;
-  ImGui::SetNextItemWidth(160);
-  if (ImGui::Combo(tr("Theme"), &ti, themes, 2)) { g.theme = themes[ti]; ch = true; }
-  ch |= ImGui::Checkbox(tr("Install mod dependencies without asking"), &g.autoInstallDeps);
-  help(tr("Off: installing a mod opens a dialog where you pick the version and confirm its required dependencies."));
-  ch |= ImGui::Checkbox(tr("Animations"), &g.animations);
-  help(tr("Smooth hover effects, page transitions and theme fade."));
-  ImGui::SetNextItemWidth(160);
-  if (ImGui::SliderFloat(tr("UI scale"), &g.uiScale, 0.75f, 2.0f, "%.2f")) { ImGui::GetStyle().FontScaleMain = g.uiScale; ch = true; }
-  section(tr("Data"));
-  ImGui::Text(tr("Data folder: %s"), paths().root.string().c_str());
-  ImGui::SameLine();
-  if (ImGui::SmallButton(tr("Open"))) open_folder(paths().root);
-  ImGui::Spacing();
-  ImGui::TextDisabled("%s", tr("Accounts (including Microsoft refresh tokens) are stored in accounts.json in the data folder, readable only by you."));
   ImGui::EndChild();
   if (ch) g_settingsDirty = true;
 }
@@ -3249,8 +3492,9 @@ void init(GLFWwindow* w) {
   g_window = w;
   instances().load();
   accounts().load();
-  pal::target = pal::mix = global_settings().theme == "light" ? 1.f : 0.f;
-  pal::apply_mix();
+  reload_themes();
+  pal::sig = global_settings().theme + "#" + std::to_string(g_themesRev);
+  pal::set_target(compute_palette(find_theme(global_settings().theme)), false);
   apply_style();
   ensure_manifest();
   {
@@ -3276,8 +3520,15 @@ void frame() {
   account_time_update();
   pump_icons();
   g_animLive = false;
-  pal::target = global_settings().theme == "light" ? 1.f : 0.f;
-  if (pal::step(ImGui::GetIO().DeltaTime, global_settings().animations)) { apply_style(); g_animLive = true; }
+  {
+    const bool anim = global_settings().animations;
+    std::string sig = g_tedit.active ? "edit#" + std::to_string(g_tedit.rev) : global_settings().theme + "#" + std::to_string(g_themesRev);
+    if (sig != pal::sig) {
+      pal::sig = sig;
+      pal::set_target(compute_palette(g_tedit.active ? g_tedit.t : find_theme(global_settings().theme)), anim && !g_tedit.active);
+      apply_style(); g_animLive = true;
+    } else if (pal::step(ImGui::GetIO().DeltaTime, anim)) { apply_style(); g_animLive = true; }
+  }
   ImGuiViewport* vp = ImGui::GetMainViewport();
   ImGui::SetNextWindowPos(vp->WorkPos);
   ImGui::SetNextWindowSize(vp->WorkSize);

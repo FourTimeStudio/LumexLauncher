@@ -16,6 +16,7 @@
 #include "mods.hpp"
 #include "mojang.hpp"
 #include "skin.hpp"
+#include "theme.hpp"
 #include "updater.hpp"
 #include "worlds.hpp"
 
@@ -760,6 +761,68 @@ static void test_elyby() {
   CHECK(!any);
 }
 
+static void test_theme() {
+  CHECK(theme_slot_count() == 30 && std::string(theme_slot_name(0)) == "bg" && theme_slot_index("accent") == 8 && theme_slot_index("nope") == -1);
+  uint32_t c = 0;
+  CHECK(parse_hex_color("#a1B2c3", c) && c == 0xa1b2c3 && parse_hex_color("fff", c) && c == 0xffffff && parse_hex_color(" #000 ", c) && c == 0);
+  CHECK(!parse_hex_color("", c) && !parse_hex_color("#12345", c) && !parse_hex_color("#gggggg", c) && !parse_hex_color("#1234567", c));
+  CHECK_EQ(hex_color(0x0a0b0c), std::string("#0a0b0c"));
+  CHECK(mix_color(0x000000, 0xffffff, 0.5f) == 0x808080 && mix_color(0x102030, 0x102030, 0.7f) == 0x102030);
+  CHECK(color_luminance(0xffffff) > 0.99f && color_luminance(0x000000) < 0.01f && color_luminance(0xf0a22b) > 0.4f);
+
+  auto all = builtin_themes();
+  CHECK(all.size() >= 8 && all[0].id == "dark" && all[1].id == "light");
+  std::set<std::string> ids;
+  for (auto& t : all) { CHECK(t.builtin && !t.name.empty()); ids.insert(t.id); CHECK(compute_palette(t).size() == theme_slot_count()); }
+  CHECK(ids.size() == all.size());
+  CHECK(compute_palette(all[0]) == base_palette(false) && compute_palette(all[1]) == base_palette(true));
+  // the derivation reproduces the original dark palette from its own three colours (accent group excepted)
+  Theme d = all[0]; d.raw = false;
+  auto pd = compute_palette(d), bd = base_palette(false);
+  int same = 0; for (size_t i = 0; i < pd.size(); i++) if (std::abs((int)(pd[i] >> 16 & 255) - (int)(bd[i] >> 16 & 255)) <= 1) same++;
+  CHECK(same >= 26);
+  // a custom theme: bg/text/accent land where they should, the rest follows, overrides win
+  Theme m; m.name = "T"; m.bg = 0x0d1117; m.text = 0xe6edf3; m.accent = 0x58a6ff;
+  auto pm = compute_palette(m);
+  CHECK(pm[0] == 0x0d1117 && pm[6] == 0xe6edf3 && pm[8] == 0x58a6ff);
+  CHECK(pm[9] != pm[8] && pm[10] != pm[8]);
+  CHECK(pm[14] == 0xf4f4f4);   // dark blue accent: light text on the button
+  Theme y = m; y.accent = 0xf0a22b; CHECK(compute_palette(y)[14] == 0x101010);   // bright accent: dark text
+  m.over["panel"] = 0x123456;
+  CHECK(compute_palette(m)[theme_slot_index("panel")] == 0x123456);
+  Theme lt = m; lt.light = true; lt.over.clear(); lt.bg = 0xffffff; lt.text = 0x000000;
+  CHECK(compute_palette(lt)[theme_slot_index("panel")] == 0xffffff);   // light panels sit above the background
+
+  CHECK_EQ(theme_slug("My Theme!"), std::string("my-theme"));
+  CHECK_EQ(theme_slug("  "), std::string("theme"));
+  CHECK_EQ(theme_slug("Тема"), std::string("theme"));
+
+  json j = theme_to_json(m);
+  Theme back; std::string err;
+  CHECK(theme_from_json(j, back, &err) && back.name == "T" && back.bg == m.bg && back.accent == m.accent && back.over.at("panel") == 0x123456 && !back.light);
+  CHECK(theme_from_json(json{{"name", "Mini"}}, back, &err) && back.bg == 0x101010 && !back.light);
+  CHECK(theme_from_json(json{{"name", "L"}, {"base", "light"}}, back, &err) && back.light && back.bg == 0xf3f3f3);
+  CHECK(!theme_from_json(json{{"base", "dark"}}, back, &err) && !theme_from_json(json::array(), back, &err));
+  CHECK(!theme_from_json(json{{"name", "x"}, {"base", "blue"}}, back, &err));
+  CHECK(!theme_from_json(json{{"name", "x"}, {"accent", "red"}}, back, &err) && err.find("accent") != std::string::npos);
+  CHECK(!theme_from_json(json{{"name", "x"}, {"colors", {{"nonsense", "#fff"}}}}, back, &err) && err.find("unknown") != std::string::npos);
+  CHECK(!theme_from_json(json{{"name", "x"}, {"colors", {{"panel", 5}}}}, back, &err));
+
+  fs::path dir = fs::temp_directory_path() / ("lumex-th-" + random_hex(4));
+  CHECK(load_user_themes(dir).empty());
+  m.id.clear();
+  std::string id1 = save_user_theme(dir, m, &err), id2 = save_user_theme(dir, m, &err);
+  CHECK(id1 == "u:t" && id2 == "u:t-2");
+  m.id = id1; m.accent = 0x00ff00;
+  CHECK(save_user_theme(dir, m, &err) == id1);   // an existing user theme is overwritten, not duplicated
+  write_file(dir / "broken.json", "{not json"); write_file(dir / "noname.json", "{}"); write_file(dir / "notes.txt", "x");
+  auto users = load_user_themes(dir);
+  CHECK(users.size() == 2 && users[0].id == "u:t-2" && users[1].id == "u:t" && users[1].accent == 0x00ff00 && !users[0].builtin);
+  CHECK(!delete_user_theme(dir, "dark") && !delete_user_theme(dir, "u:../x") && !delete_user_theme(dir, "u:missing"));
+  CHECK(delete_user_theme(dir, "u:t") && load_user_themes(dir).size() == 1);
+  std::error_code ec; fs::remove_all(dir, ec);
+}
+
 static void test_crash() {
   CHECK(java_for_class_version(65) == 21 && java_for_class_version(61) == 17 && java_for_class_version(52) == 8 && java_for_class_version(3) == 0);
 
@@ -859,6 +922,7 @@ int main() {
   test_updater();
   test_cf_pack();
   test_elyby();
+  test_theme();
   std::cout << (checks - failures) << "/" << checks << " checks passed\n";
   return failures ? 1 : 0;
 }
