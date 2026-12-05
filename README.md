@@ -67,6 +67,13 @@ Your data (instances, accounts, settings) lives in `~/.local/share/LumexLauncher
 
 Pull requests are welcome. Please keep changes focused, run `ctest` before sending, and keep the interface text translatable: wrap visible strings in `tr("...")` and run `python3 tools/extract_strings.py` to refresh `lang/en.json`. Translators can work directly in Crowdin, see [TRANSLATING.md](TRANSLATING.md).
 
+## Support the Project
+
+Lumex Launcher is free and open-source software developed independently. If you find it useful and want to support further development, any contribution is greatly appreciated:
+
+* **TON:** `UQBiGKMRU7AsEhwchcmRs9xvkaEnBNbIGXA3fS2EhtLQUiJ8`
+* **Litecoin (LTC):** `ltc1qxmt9y0uyrj8tcyqjdanrzat0mtxsrranv7xzv6`
+
 ## License
 
 Copyright (C) 2026 FourTimeStudio
