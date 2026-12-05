@@ -126,7 +126,7 @@ bool elyby_fetch(const std::string& nick, SkinImage& out, std::string* err) {
   return false;
 }
 
-SkinLookup load_skin_for_account(const Account& acc, bool elyEnabled) {
+SkinLookup load_skin_for_account(const Account& acc) {
   SkinLookup res;
   std::string err;
   if (acc.is_ms()) {
@@ -148,7 +148,7 @@ SkinLookup load_skin_for_account(const Account& acc, bool elyEnabled) {
     } else {
       res.note = "account has no custom skin";
     }
-  } else if (elyEnabled && acc.elyBySkin) {
+  } else if (acc.is_ely()) {
     if (elyby_fetch(acc.name, res.image, &err)) { res.source = "Ely.by"; return res; }
     std::string bytes;
     if (read_file(cache_file("ely_" + lower(acc.name)), bytes) && decode_skin_png(bytes, res.image) && err.find("no skin") == std::string::npos) {

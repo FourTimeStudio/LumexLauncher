@@ -27,7 +27,7 @@ json GlobalSettings::to_json() const {
   j["showConsoleOnLaunch"] = showConsoleOnLaunch; j["minimizeOnLaunch"] = minimizeOnLaunch;
   j["downloadThreads"] = downloadThreads; j["verifyHashes"] = verifyHashes;
   j["showSnapshots"] = showSnapshots; j["showOldVersions"] = showOldVersions; j["language"] = language;
-  j["curseforgeKey"] = curseforgeKey; j["msClientId"] = msClientId; j["elyBySkins"] = elyBySkins;
+  j["curseforgeKey"] = curseforgeKey; j["msClientId"] = msClientId;
   j["uiScale"] = uiScale; j["theme"] = theme; j["animations"] = animations; j["autoInstallDeps"] = autoInstallDeps; j["checkUpdates"] = checkUpdates; j["skippedUpdate"] = skippedUpdate;
   j["selectedAccount"] = selectedAccount; j["lastInstance"] = lastInstance;
   return j;
@@ -48,7 +48,6 @@ GlobalSettings GlobalSettings::from_json(const json& j) {
   if (s.curseforgeKey.empty()) s.curseforgeKey = LUMEX_CF_KEY;   // build-time default
 #endif
   get(j, "msClientId", s.msClientId); if (s.msClientId.empty()) s.msClientId = kDefaultMsClientId;
-  get(j, "elyBySkins", s.elyBySkins);
   get(j, "uiScale", s.uiScale); get(j, "theme", s.theme); get(j, "animations", s.animations); get(j, "autoInstallDeps", s.autoInstallDeps); get(j, "checkUpdates", s.checkUpdates); get(j, "skippedUpdate", s.skippedUpdate);
   get(j, "selectedAccount", s.selectedAccount); get(j, "lastInstance", s.lastInstance);
   if (s.maxMemMB < 256) s.maxMemMB = 256;

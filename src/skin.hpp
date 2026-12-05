@@ -24,7 +24,7 @@ struct SkinLookup {
   std::string note;    // why we fell back, if we did
 };
 // Network (blocking). Never throws; falls back to cache, then to the default skin.
-SkinLookup load_skin_for_account(const Account& acc, bool elyByEnabled);
+SkinLookup load_skin_for_account(const Account& acc);   // Microsoft: Mojang skin, Ely.by: Ely.by skin, offline: default
 // Ely.by skin-system lookup for a nickname. Returns false if the player has no skin there.
 bool elyby_fetch(const std::string& nick, SkinImage& out, std::string* err);
 

@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
       for (auto& i : instances().all())
         std::cout << i.id << "\t" << i.name << "\t" << i.mcVersion << "\t" << loader_label(i.loader) << " " << i.loaderVersion << "\n";
     } else if (cmd == "account-add" && args.size() >= 2) {
-      std::string id = accounts().add_offline(args[1], true);
+      std::string id = accounts().add_offline(args[1]);
       if (id.empty()) { std::cerr << "invalid name (3-16 chars, letters/digits/_)\n"; return 1; }
       std::cout << "added " << id << "\n";
     } else if (cmd == "accounts") {
@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
       if (args.size() >= 3) {
         bool found = false;
         for (auto& a : accounts().all()) if (a.name == args[2]) { acc = a; found = true; }
-        if (!found) { std::string id = accounts().add_offline(args[2], true); if (id.empty()) { std::cerr << "invalid account name\n"; return 1; } acc = *accounts().find(id); }
+        if (!found) { std::string id = accounts().add_offline(args[2]); if (id.empty()) { std::cerr << "invalid account name\n"; return 1; } acc = *accounts().find(id); }
       } else if (!accounts().all().empty()) acc = accounts().all()[0];
       else { std::cerr << "no accounts; pass a name\n"; return 1; }
       std::string err;

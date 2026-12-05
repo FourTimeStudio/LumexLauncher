@@ -17,7 +17,7 @@ json Account::to_json() const {
   json j;
   j["id"] = id; j["type"] = type; j["name"] = name; j["uuid"] = uuid;
   j["accessToken"] = accessToken; j["refreshToken"] = refreshToken; j["expiresAt"] = expiresAt;
-  j["skinUrl"] = skinUrl; j["skinModel"] = skinModel; j["elyBySkin"] = elyBySkin;
+  j["skinUrl"] = skinUrl; j["skinModel"] = skinModel;
   return j;
 }
 Account Account::from_json(const json& j) {
@@ -31,7 +31,6 @@ Account Account::from_json(const json& j) {
   a.expiresAt = j.value("expiresAt", (int64_t)0);
   a.skinUrl = j.value("skinUrl", "");
   a.skinModel = j.value("skinModel", "classic");
-  a.elyBySkin = j.value("elyBySkin", true);
   return a;
 }
 
@@ -59,14 +58,13 @@ bool AccountStore::valid_offline_name(const std::string& n) {
   if (n.size() < 3 || n.size() > 16) return false;
   return std::all_of(n.begin(), n.end(), [](unsigned char c) { return isalnum(c) || c == '_'; });
 }
-std::string AccountStore::add_offline(const std::string& name, bool elyBy) {
+std::string AccountStore::add_offline(const std::string& name) {
   if (!valid_offline_name(name)) return "";
   Account a;
   a.id = random_hex(8);
   a.type = "offline";
   a.name = name;
   a.uuid = offline_uuid(name);
-  a.elyBySkin = elyBy;
   list_.push_back(a);
   save();
   return a.id;
@@ -237,7 +235,6 @@ bool ely_parse_auth(const json& j, const std::string& clientToken, Account& out,
   out.accessToken = j["accessToken"].get<std::string>();
   out.refreshToken = j.value("clientToken", clientToken);   // Yggdrasil client token
   out.expiresAt = 0;
-  out.elyBySkin = true;
   return true;
 }
 

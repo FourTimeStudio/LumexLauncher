@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 FourTimeStudio
-// Accounts: offline (with optional Ely.by skins) and Microsoft (device-code OAuth -> Xbox -> XSTS -> Minecraft).
+// Accounts: offline, Microsoft (device-code OAuth -> Xbox -> XSTS -> Minecraft).
 #pragma once
 #include "util.hpp"
 
@@ -16,7 +16,6 @@ struct Account {
   int64_t expiresAt = 0;     // unix seconds, minecraft token expiry
   std::string skinUrl;       // last known skin url (microsoft)
   std::string skinModel;     // "classic" | "slim"
-  bool elyBySkin = true;     // offline: look up skin on Ely.by
 
   bool is_ms() const { return type == "microsoft"; }
   bool is_ely() const { return type == "elyby"; }      // real Ely.by login (skins work in game through authlib-injector)
@@ -34,7 +33,7 @@ class AccountStore {
   void save() const;
   std::vector<Account>& all() { return list_; }
   Account* find(const std::string& id);
-  std::string add_offline(const std::string& name, bool elyBy);
+  std::string add_offline(const std::string& name);
   void add_or_replace(const Account& a);  // microsoft: replace by uuid
   void remove(const std::string& id);
   static bool valid_offline_name(const std::string& n);

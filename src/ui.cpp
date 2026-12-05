@@ -2483,7 +2483,6 @@ void start_ms_login() {
 }
 
 std::string g_newOffline;
-bool g_newOfflineEly = true;
 
 struct ElyLogin {
   std::string user, pass, totp;
@@ -2551,10 +2550,6 @@ void draw_accounts_page() {
     if (danger_button(tr("Remove"), ImVec2(90, 30))) removeId = a.id;
     ImGui::SetCursorScreenPos(ImVec2(p.x + 58, p.y + 58));
     ImGui::TextDisabled(tr("%s"), dash_uuid(a.uuid).c_str());
-    if (a.type == "offline") {
-      ImGui::SetCursorScreenPos(ImVec2(p.x + 58, p.y + 82));
-      if (ImGui::Checkbox(tr("Use Ely.by skin"), &a.elyBySkin)) accounts().save();
-    }
     end_panel();
     ImGui::PopID();
   }
@@ -2568,13 +2563,10 @@ void draw_accounts_page() {
   ImGui::SetNextItemWidth(260);
   ImGui::InputTextWithHint("##off", tr("Nickname (3-16: letters, digits, _)"), &g_newOffline);
   ImGui::SameLine();
-  ImGui::Checkbox(tr("Ely.by skin"), &g_newOfflineEly);
-  help(tr("Looks the nickname up on skinsystem.ely.by to show its skin in the 3D viewer."));
-  ImGui::SameLine();
   bool valid = AccountStore::valid_offline_name(g_newOffline);
   if (!valid) ImGui::BeginDisabled();
   if (accent_button(tr("Add"), ImVec2(70, 0))) {
-    std::string id = accounts().add_offline(g_newOffline, g_newOfflineEly);
+    std::string id = accounts().add_offline(g_newOffline);
     if (!id.empty()) { if (gs.selectedAccount.empty()) { gs.selectedAccount = id; g_settingsDirty = true; } g_newOffline.clear(); }
   }
   if (!valid) ImGui::EndDisabled();
@@ -2685,10 +2677,9 @@ void fetch_skin_async(const Account& acc, const std::string& key, const std::str
     g_skin.lookup.key = key;
   }
   Account a = acc;
-  bool ely = global_settings().elyBySkins;
-  if (!elyOverride.empty()) { a = Account(); a.type = "offline"; a.name = elyOverride; a.uuid = offline_uuid(elyOverride); a.elyBySkin = true; ely = true; }
-  start_job("Load skin", [a, ely, key](Job&) {
-    SkinLookup r = load_skin_for_account(a, ely);
+  if (!elyOverride.empty()) { a = Account(); a.type = "elyby"; a.name = elyOverride; a.uuid = offline_uuid(elyOverride); }
+  start_job("Load skin", [a, key](Job&) {
+    SkinLookup r = load_skin_for_account(a);
     std::lock_guard<std::mutex> l(g_skin.lookup.m);
     if (g_skin.lookup.key != key) return;
     g_skin.lookup.value = r;
@@ -2930,8 +2921,10 @@ void draw_skin_page() {
     } else if (cur && cur->is_ely()) {
       ImGui::TextDisabled("%s", tr("This is your Ely.by skin. Change it on ely.by; the game loads it from there."));
     } else {
-      ImGui::TextDisabled("%s", tr("Offline accounts use the Ely.by skin of the same nickname."));
-      if (ghost_button(tr("Open Ely.by skins"))) open_url("https://ely.by/skins");
+      ImGui::PushTextWrapPos();
+      ImGui::TextDisabled("%s", tr("Offline accounts have no skin of their own in the game. Sign in with Microsoft or Ely.by on the Accounts page to get one."));
+      ImGui::PopTextWrapPos();
+      if (ghost_button(tr("Open Accounts"))) g_page = Page::Accounts;
     }
     end_panel();
   };
@@ -3344,8 +3337,6 @@ void draw_settings_page() {
       break;
     }
     case SetTab::Online: {
-      section(tr("Services"));
-      ch |= ImGui::Checkbox(tr("Look up Ely.by skins for offline accounts"), &g.elyBySkins);
       section(tr("Updates"));
       ch |= ImGui::Checkbox(tr("Check for launcher updates on start"), &g.checkUpdates);
       ImGui::AlignTextToFramePadding();

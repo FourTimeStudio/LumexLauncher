@@ -36,7 +36,6 @@ struct GlobalSettings {
   // Services
   std::string curseforgeKey;    // CurseForge API key (https://console.curseforge.com)
   std::string msClientId = kDefaultMsClientId;  // Azure app (client) id for Microsoft login
-  bool elyBySkins = true;       // fetch Ely.by skins for offline accounts
   // UI
   float uiScale = 1.0f;
   std::string theme = "dark";   // dark | light
