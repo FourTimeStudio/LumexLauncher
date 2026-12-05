@@ -2,7 +2,7 @@
 // Copyright (C) 2026 FourTimeStudio
 // Lumex Launcher - utility layer: strings, files, hashing, logging, jobs, paths.
 #pragma once
-// windows.h (pulled in by curl/winsock too) defines min/max macros that break std::min/std::max.
+
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -29,10 +29,9 @@ namespace fs = std::filesystem;
 using json = nlohmann::json;
 
 constexpr const char* kAppName = "LumexLauncher";
-constexpr const char* kOldAppName = "FTLauncher";  // data folder used before the rename (migrated on start)
-// Public Azure app (client) id; not a secret.
+constexpr const char* kOldAppName = "FTLauncher";
 constexpr const char* kDefaultMsClientId = "cb8a51d2-8935-4eeb-8484-cb15108c50bf";
-constexpr const char* kAppVersion = "0.1.2";
+constexpr const char* kAppVersion = "0.1.3";
 
 // ---------- strings ----------
 std::string lower(std::string s);
@@ -46,8 +45,8 @@ bool ends_with(const std::string& s, const std::string& p);
 
 // ---------- hashing / ids ----------
 std::string sha1_hex(const std::string& data);
-std::string sha1_file(const fs::path& p);  // "" on error
-std::string md5_raw(const std::string& data);  // 16 raw bytes
+std::string sha1_file(const fs::path& p);
+std::string md5_raw(const std::string& data);
 std::string offline_uuid(const std::string& name);  // dashless, same as vanilla "OfflinePlayer:<name>"
 std::string random_hex(size_t bytes);
 std::string dash_uuid(const std::string& dashless);
@@ -55,7 +54,7 @@ std::string undash_uuid(std::string s);
 
 // ---------- files ----------
 bool read_file(const fs::path& p, std::string& out);
-bool write_file(const fs::path& p, const std::string& data);  // atomic (tmp + rename)
+bool write_file(const fs::path& p, const std::string& data);
 json load_json(const fs::path& p, const json& fallback = json::object());
 bool save_json(const fs::path& p, const json& j);
 
@@ -103,18 +102,18 @@ struct Job {
   Progress prog;
   std::atomic<bool> done{false};
   std::mutex m;
-  std::string error;  // empty on success
-  std::function<void(Job&)> onFinish;  // runs on the UI thread via pump_jobs()
+  std::string error;
+  std::function<void(Job&)> onFinish;
   std::string get_error() { std::lock_guard<std::mutex> l(m); return error; }
   void set_error(const std::string& e) { std::lock_guard<std::mutex> l(m); error = e; }
 };
 using JobPtr = std::shared_ptr<Job>;
-// Runs fn on a worker thread. Exceptions become job errors.
+
 JobPtr start_job(const std::string& title, std::function<void(Job&)> fn,
                  std::function<void(Job&)> onFinish = nullptr);
-void pump_jobs();                       // call from UI thread each frame
-std::vector<JobPtr> active_jobs();      // snapshot of unfinished jobs
-void join_all_jobs();                   // used at shutdown / by the CLI
+void pump_jobs();
+std::vector<JobPtr> active_jobs();
+void join_all_jobs();
 
 // ---------- paths ----------
 struct Paths {

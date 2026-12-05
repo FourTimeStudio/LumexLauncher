@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LumexLauncher VERSION 0.1.2 LANGUAGES CXX)
+project(LumexLauncher VERSION 0.1.3 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
@@ -97,4 +97,4 @@ add_custom_target(lumex_lang ALL
   COMMENT "Copying translations and assets")
 add_dependencies(lumex_lang lumlauncher)
 install(DIRECTORY lang/ DESTINATION lang)
-install(DIRECTORY assets/ DESTINATION assets)
+install(DIRECTORY assets/ DESTINATION assets)
