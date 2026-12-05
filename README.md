@@ -63,14 +63,6 @@ Your data (instances, accounts, settings) lives in `~/.local/share/LumexLauncher
 - **Microsoft sign-in**: works out of the box with the Lumex application ID. If you fork the project, register your own app in the Azure portal (personal accounts, public client flow allowed), request Minecraft API access at <https://aka.ms/AppRegInfo>, and put its ID in *Settings, Services*.
 - **CurseForge**: the CurseForge API needs a free key from <https://console.curseforge.com>. Paste it in *Settings, Services*. Modrinth needs no key.
 
-## Known limitations
-
-- Ely.by skins are shown in the launcher, but in the game they are not applied to offline accounts (that needs a skin mod or a real Ely.by login, which is not implemented yet).
-- Mod update checks work for Modrinth only; CurseForge modpacks cannot be imported yet.
-- No crash analyzer yet.
-
-The full to-do list is tracked in the issues once the repository is public. Good first areas: more languages, Linux packaging, CurseForge modpack import.
-
 ## Contributing
 
 Pull requests are welcome. Please keep changes focused, run `ctest` before sending, and keep the interface text translatable: wrap visible strings in `tr("...")` and run `python3 tools/extract_strings.py` to refresh `lang/en.json`. Translators can work directly in Crowdin, see [TRANSLATING.md](TRANSLATING.md).
