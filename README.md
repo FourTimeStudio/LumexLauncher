@@ -25,7 +25,7 @@
 - **Console**: live game output with filter, per-game tabs, copy and stop.
 - **Crash notice and launch hooks**: wrapper command (for example `gamemoderun`), pre-launch and post-exit commands, environment variables.
 - **Looks**: dark and light themes, smooth animations that can be switched off, UI scale.
-- **Languages**: English and Russian, translations managed through Crowdin.
+- **Languages**: English and other languages I will add it in the future
 - **Small and quick**: one native executable, software-rendered skin viewer, starts instantly.
 
 Status: tested on Windows and Linux. macOS should build but has not been tested. The project is young, so expect rough edges and please report them.
