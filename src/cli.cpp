@@ -77,7 +77,7 @@ int main(int argc, char** argv) {
       } else if (!accounts().all().empty()) acc = accounts().all()[0];
       else { std::cerr << "no accounts; pass a name\n"; return 1; }
       std::string err;
-      if (acc.is_ms() && !ms_refresh_if_needed(acc, global_settings().msClientId, &err)) { std::cerr << "login: " << err << "\n"; return 1; }
+      if (!account_refresh_if_needed(acc, global_settings().msClientId, &err)) { std::cerr << "login: " << err << "\n"; return 1; }
       Progress p;
       std::atomic<bool> stop{false};
       std::thread watcher([&] {
@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
       watcher.join();
       if (cmd == "command") {
         for (auto& a : plan.argv) {
-          std::string shown = a == acc.launch_token() && acc.is_ms() ? "<token>" : a;
+          std::string shown = a == acc.launch_token() && acc.has_token() ? "<token>" : a;
           std::cout << shown << "\n";
         }
         return 0;

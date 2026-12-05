@@ -7,6 +7,7 @@
 #include "archive.hpp"
 #include "iconcache.hpp"
 #include "java.hpp"
+#include "crash.hpp"
 #include "i18n.hpp"
 #include "image.hpp"
 #include "launch.hpp"
@@ -15,6 +16,7 @@
 #include "mods.hpp"
 #include "mojang.hpp"
 #include "skin.hpp"
+#include "updater.hpp"
 #include "worlds.hpp"
 
 using namespace ftl;
@@ -518,11 +520,16 @@ static void test_i18n() {
   fs::create_directories(dir);
   write_file(dir / "xx.json", R"({"@language":"Xish","Install":"Ins","Page %d":"P %d"})");
   write_file(dir / "bad.json", "not json");
+  write_file(dir / "stub.json", R"({"@language":"Stub","Install":"Install","Page %d":"Page %d"})");
   auto langs = i18n_available({dir});
   CHECK(langs.size() >= 2 && langs[0].code == "en");
   bool foundXx = false;
   for (auto& l : langs) if (l.code == "xx" && l.name == "Xish") foundXx = true;
   CHECK(foundXx);
+  bool foundStub = false;
+  for (auto& l : langs) if (l.code == "stub" || l.code == "bad") foundStub = true;
+  CHECK(!foundStub);                                              // unfinished stubs and broken files are hidden
+  CHECK(i18n_translated_count(i18n_parse(R"({"@language":"x","A":"A","B":"b"})")) == 1);
   CHECK(i18n_set("xx", {dir}) && i18n_current() == "xx");
   CHECK(std::string(tr("Install")) == "Ins");
   CHECK(std::string(tr("Install##btn1")) == "Ins##btn1");        // widget id survives
@@ -536,6 +543,294 @@ static void test_i18n() {
   CHECK(language_code_from_locale("ru_RU.UTF-8") == "ru" && language_code_from_locale("en-US") == "en");
   CHECK(language_code_from_locale("C") == "en" && language_code_from_locale("") == "en" && language_code_from_locale("uk_UA") == "uk");
   fs::remove_all(dir);
+}
+
+static void test_server_join() {
+  auto a = parse_server_address("mc.example.com");
+  CHECK(a.valid() && a.host == "mc.example.com" && a.port == 25565);
+  a = parse_server_address("  play.me:19132 ");
+  CHECK(a.valid() && a.host == "play.me" && a.port == 19132);
+  a = parse_server_address("[::1]:2000");
+  CHECK(a.valid() && a.host == "::1" && a.port == 2000);
+  CHECK(parse_server_address("[::1]").port == 25565);
+  CHECK(!parse_server_address("").valid() && !parse_server_address("host:").valid() && !parse_server_address("host:99999").valid());
+  CHECK(!parse_server_address("bad host").valid() && !parse_server_address("a:b:c").valid() && !parse_server_address("host:0").valid());
+  CHECK(!parse_server_address("x; rm -rf").valid());
+}
+
+static void test_mod_filter() {
+  InstalledMod m; m.name = "Sodium"; m.file = "sodium-fabric-0.5.jar.disabled"; m.version = "0.5.8"; m.source = "Modrinth";
+  CHECK(installed_mod_matches(m, "") && installed_mod_matches(m, "sod") && installed_mod_matches(m, "fabric"));
+  CHECK(installed_mod_matches(m, "0.5.8") && installed_mod_matches(m, "modrin") && !installed_mod_matches(m, "lithium"));
+}
+
+static void test_cf_updates() {
+  auto mk = [](const char* file, const char* date, const char* type) {
+    ModVersion v; v.file.filename = file; v.date = date; v.type = type; return v;
+  };
+  std::vector<ModVersion> vs = {mk("m-3-beta.jar", "2025-03-01", "beta"), mk("m-2.jar", "2025-02-01", "release"), mk("m-1.jar", "2025-01-01", "release")};
+  const ModVersion* u = pick_curseforge_update(vs, "m-1.jar");
+  CHECK(u && u->file.filename == "m-2.jar");                  // beta skipped for a release install
+  CHECK(pick_curseforge_update(vs, "m-2.jar") == nullptr);    // only a beta is newer
+  u = pick_curseforge_update(vs, "m-2.jar");
+  CHECK(!u);
+  vs[1].type = "beta";
+  std::vector<ModVersion> betas = {mk("b-2.jar", "2025-02-01", "beta"), mk("b-1.jar", "2025-01-01", "beta")};
+  u = pick_curseforge_update(betas, "b-1.jar");
+  CHECK(u && u->file.filename == "b-2.jar");                  // beta installs may move to betas
+  CHECK(pick_curseforge_update(vs, "unknown.jar") == nullptr && pick_curseforge_update({}, "x.jar") == nullptr);
+  CHECK(pick_curseforge_update(vs, "m-3-beta.jar") == nullptr);   // already newest
+}
+
+static bool has_finding(const std::vector<CrashFinding>& v, const std::string& id) {
+  for (auto& f : v) if (f.id == id) return true;
+  return false;
+}
+
+static void test_updater() {
+  CHECK_EQ(sha256_hex("abc"), std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+  CHECK_EQ(sha256_hex(""), std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+  CHECK_EQ(sha256_hex(std::string(1000, 'a')).size(), (size_t)64);
+  std::vector<int> v; bool pre = false;
+  CHECK(parse_version("v1.2.3", v, &pre) && v == std::vector<int>({1, 2, 3}) && !pre);
+  CHECK(parse_version("0.2.0-beta.1", v, &pre) && v == std::vector<int>({0, 2, 0}) && pre);
+  CHECK(!parse_version("", v) && !parse_version("latest", v) && !parse_version("1..2", v) && !parse_version("1.2.", v));
+  CHECK(compare_versions("0.1.1", "0.1.0") > 0 && compare_versions("v0.1.0", "0.1.0") == 0);
+  CHECK(compare_versions("0.10.0", "0.9.0") > 0 && compare_versions("1.0", "1.0.0") == 0);
+  CHECK(compare_versions("1.0.0-rc1", "1.0.0") < 0 && compare_versions("1.0.1-rc1", "1.0.0") > 0);
+
+  std::string want = update_asset_name();
+  json rel = {{"tag_name", "v0.2.0"}, {"html_url", "https://github.com/x/y/releases/tag/v0.2.0"}, {"body", "Notes"},
+              {"assets", json::array({{{"name", "other.zip"}, {"browser_download_url", "https://e/other"}},
+                                      {{"name", want}, {"browser_download_url", "https://e/pkg"}, {"size", 1234},
+                                       {"digest", "sha256:ABCDEF"}}})}};
+  UpdateInfo u;
+  CHECK(parse_release(rel, "0.1.0", u) && u.available && u.version == "0.2.0" && u.assetUrl == "https://e/pkg");
+  CHECK(u.sha256 == "abcdef" && u.assetSize == 1234 && u.notes == "Notes");
+  CHECK(parse_release(rel, "0.2.0", u) && !u.available);
+  CHECK(parse_release(rel, "0.3.0", u) && !u.available);
+  rel["prerelease"] = true;
+  CHECK(parse_release(rel, "0.1.0", u) && !u.available);
+  rel["prerelease"] = false; rel["assets"] = json::array();
+  CHECK(parse_release(rel, "0.1.0", u) && !u.available);   // release without a package for this OS
+  CHECK(!parse_release(json::object(), "0.1.0", u) && !parse_release(json{{"tag_name", "nightly"}}, "0.1.0", u));
+
+  // stage + apply with a running-exe style swap, rollback on failure
+  fs::path base = fs::temp_directory_path() / ("lumex-upd-" + random_hex(4));
+  fs::path stage = base / "stage" / "Release", inst = base / "inst";
+  fs::create_directories(stage / "lang"); fs::create_directories(inst / "lang");
+  write_file(stage / "app.bin", "new"); write_file(stage / "lang" / "ru.json", "{new}"); write_file(stage / "lang" / "de.json", "{de}");
+  write_file(inst / "app.bin", "old"); write_file(inst / "lang" / "ru.json", "{old}"); write_file(inst / "mine.txt", "keep");
+  std::string err; std::string zipPath = (base / "pkg.zip").string();
+  std::vector<ZipItem> items;
+  items.push_back({"Release/app.bin", "new", {}}); items.push_back({"Release/lang/de.json", "{de}", {}});
+  CHECK(zip_create(zipPath, items, &err));
+  fs::path root;
+  CHECK(stage_update(zipPath, "app.bin", root, &err) && root.filename() == "Release");
+  CHECK(!stage_update(zipPath, "missing.exe", root, &err));
+  CHECK(apply_update(stage, inst, &err));
+  std::string c;
+  read_file(inst / "app.bin", c); CHECK_EQ(c, std::string("new"));
+  read_file(inst / "app.bin.old", c); CHECK_EQ(c, std::string("old"));
+  read_file(inst / "lang" / "ru.json", c); CHECK_EQ(c, std::string("{new}"));
+  CHECK(fs::exists(inst / "lang" / "de.json") && fs::exists(inst / "mine.txt"));
+  cleanup_old_files(inst);
+  CHECK(!fs::exists(inst / "app.bin.old") && !fs::exists(inst / "lang" / "ru.json.old") && fs::exists(inst / "app.bin"));
+  CHECK(dir_writable(inst));
+  CHECK(!apply_update(base / "nothing", inst, &err));
+  std::error_code ec; fs::remove_all(base, ec);
+}
+
+static void test_cf_pack() {
+  json m = {{"minecraftVersion", ""}, {"manifestType", "minecraftModpack"}, {"name", "Cool Pack"}, {"version", "1.2"}, {"author", "me"},
+            {"overrides", "overrides"},
+            {"minecraft", {{"version", "1.20.1"}, {"modLoaders", json::array({{{"id", "forge-47.2.0"}, {"primary", true}}})}}},
+            {"files", json::array({{{"projectID", 10}, {"fileID", 1001}, {"required", true}},
+                                   {{"projectID", 20}, {"fileID", 2002}, {"required", false}},
+                                   {{"projectID", 30}, {"fileID", 3003}}})}};
+  CfPackInfo info; std::string err;
+  CHECK(parse_curseforge_manifest(m, info, &err));
+  CHECK(info.name == "Cool Pack" && info.mcVersion == "1.20.1" && info.loader == Loader::Forge && info.loaderVersion == "47.2.0");
+  CHECK(info.files.size() == 3 && info.files[1].fileId == 2002 && !info.files[1].required && info.files[2].required);
+  m["minecraft"]["modLoaders"] = json::array({{{"id", "fabric-0.15.7"}}});
+  CHECK(parse_curseforge_manifest(m, info, &err) && info.loader == Loader::Fabric && info.loaderVersion == "0.15.7");
+  m["minecraft"]["modLoaders"] = json::array({{{"id", "neoforge-21.1.5"}}, {{"id", "quilt-0.26.0"}, {"primary", true}}});
+  CHECK(parse_curseforge_manifest(m, info, &err) && info.loader == Loader::Quilt);
+  m["minecraft"]["modLoaders"] = json::array({{{"id", "liteloader-1.0"}}});
+  CHECK(!parse_curseforge_manifest(m, info, &err) && err.find("unsupported") != std::string::npos);
+  m["minecraft"]["modLoaders"] = json::array();
+  CHECK(parse_curseforge_manifest(m, info, &err) && info.loader == Loader::Vanilla);
+  m["overrides"] = "../evil";
+  CHECK(!parse_curseforge_manifest(m, info, &err));
+  m["overrides"] = "overrides"; m["files"] = json::array({{{"projectID", "x"}, {"fileID", 1}}});
+  CHECK(!parse_curseforge_manifest(m, info, &err));
+  CHECK(!parse_curseforge_manifest(json::object(), info, &err));
+
+  CHECK(cf_class_folder(6) == "mods" && cf_class_folder(12) == "resourcepacks" && cf_class_folder(6552) == "shaderpacks" && cf_class_folder(999) == "mods");
+  CHECK_EQ(cf_cdn_url(4567890, "My Mod-1.0.jar"), std::string("https://edge.forgecdn.net/files/4567/890/My%20Mod-1.0.jar"));
+
+  m["files"] = json::array({{{"projectID", 10}, {"fileID", 1001}}, {{"projectID", 20}, {"fileID", 2002}}, {{"projectID", 30}, {"fileID", 3003}}});
+  parse_curseforge_manifest(m, info, &err);
+  json files = json::array({
+    {{"id", 1001}, {"fileName", "a.jar"}, {"downloadUrl", "https://cdn.example/a.jar"}, {"fileLength", 5}, {"hashes", json::array({{{"value", "AB12"}, {"algo", 1}}, {{"value", "ff"}, {"algo", 2}}})}},
+    {{"id", 2002}, {"fileName", "pack.zip"}, {"downloadUrl", nullptr}}});
+  json mods = json::array({{{"id", 10}, {"classId", 6}}, {{"id", 20}, {"classId", 12}}});
+  std::vector<DlItem> items; std::vector<std::string> missing;
+  CHECK(resolve_cf_files(info, files, mods, items, missing, &err));
+  CHECK(items.size() == 2 && missing.size() == 1 && missing[0] == "30/3003");
+  CHECK(items[0].path == "mods/a.jar" && items[0].url == "https://cdn.example/a.jar" && items[0].sha1 == "ab12" && items[0].size == 5);
+  CHECK(items[1].path == "resourcepacks/pack.zip" && items[1].url == "https://edge.forgecdn.net/files/2/2/pack.zip");
+  files[0]["fileName"] = "../x.jar";
+  CHECK(!resolve_cf_files(info, files, mods, items, missing, &err));
+  files[0]["fileName"] = "a.jar"; files[0]["downloadUrl"] = "http://insecure/a.jar";
+  CHECK(!resolve_cf_files(info, files, mods, items, missing, &err));
+
+  // import_modpack: a zip with neither index is rejected; a pack without files needs no API key
+  fs::path base = fs::temp_directory_path() / ("lumex-cf-" + random_hex(4));
+  fs::create_directories(base);
+  init_paths(base / "root");
+  std::string e2; Instance out;
+  std::vector<ZipItem> bad; bad.push_back({"readme.txt", "hi", {}});
+  CHECK(zip_create(base / "bad.zip", bad, &e2));
+  CHECK(!import_modpack(base / "bad.zip", "", nullptr, out, &e2) && e2.find("neither") != std::string::npos);
+  json mini = {{"name", "Mini"}, {"minecraft", {{"version", "1.20.1"}, {"modLoaders", json::array({{{"id", "fabric-0.15.7"}, {"primary", true}}})}}}, {"files", json::array()}, {"overrides", "overrides"}};
+  std::vector<ZipItem> good;
+  good.push_back({"manifest.json", mini.dump(), {}}); good.push_back({"overrides/config/x.toml", "k=1", {}});
+  CHECK(zip_create(base / "good.zip", good, &e2));
+  CHECK(import_modpack(base / "good.zip", "", nullptr, out, &e2));
+  CHECK(out.name == "Mini" && out.loader == Loader::Fabric && out.mcVersion == "1.20.1");
+  std::string cfg; CHECK(read_file(out.gameDir() / "config" / "x.toml", cfg) && cfg == "k=1");
+  mini["files"] = json::array({{{"projectID", 1}, {"fileID", 2}}});
+  good[0].data = mini.dump(); zip_create(base / "needkey.zip", good, &e2);
+  CHECK(!import_modpack(base / "needkey.zip", "", nullptr, out, &e2) && e2.find("API key") != std::string::npos);
+  std::error_code ec; fs::remove_all(base, ec);
+}
+
+static void test_elyby() {
+  Account a;
+  a.type = "elyby"; a.accessToken = "tok";
+  CHECK(a.is_ely() && a.has_token() && !a.is_ms() && a.launch_token() == "tok" && a.user_type() == "mojang");
+  CHECK(std::string(a.type_label()) == "Ely.by");
+  Account off; off.type = "offline";
+  CHECK(!off.has_token() && off.launch_token() == "0" && off.user_type() == "legacy");
+
+  json ok = {{"accessToken", "AT"}, {"clientToken", "CT"}, {"selectedProfile", {{"id", "11111111-2222-3333-4444-555555555555"}, {"name", "Steve_Ely"}}}};
+  Account out; std::string err;
+  CHECK(ely_parse_auth(ok, "mine", out, &err));
+  CHECK(out.type == "elyby" && out.name == "Steve_Ely" && out.uuid == "11111111222233334444555555555555" && out.accessToken == "AT" && out.refreshToken == "CT");
+  json noClient = ok; noClient.erase("clientToken");
+  CHECK(ely_parse_auth(noClient, "mine", out, &err) && out.refreshToken == "mine");
+  json viaList = {{"accessToken", "AT"}, {"availableProfiles", json::array({{{"id", "abcd"}, {"name", "Alex"}}})}};
+  CHECK(ely_parse_auth(viaList, "c", out, &err) && out.name == "Alex");
+  CHECK(!ely_parse_auth(json{{"accessToken", "AT"}}, "c", out, &err) && err.find("profile") != std::string::npos);
+  CHECK(!ely_parse_auth(json::object(), "c", out, &err));
+  CHECK(ely_error_text(json{{"error", "ForbiddenOperationException"}, {"errorMessage", "Account protected with two factor auth."}}, 401) == "Account protected with two factor auth.");
+  CHECK(ely_error_text(json{{"error", "Oops"}}, 400) == "Oops" && ely_error_text(json(), 502) == "HTTP 502");
+
+  Account j = Account::from_json(a.to_json());
+  CHECK(j.type == "elyby" && j.accessToken == "tok");
+  CHECK(account_refresh_if_needed(off, "", &err));   // offline accounts need nothing
+
+  // authlib-injector
+  fs::path jar = "/x/authlib-injector-1.2.5.jar";
+  CHECK(authlib_injector_arg(jar) == "-javaagent:/x/authlib-injector-1.2.5.jar=https://authserver.ely.by/api/authlib-injector");
+  json rel = {{"assets", json::array({{{"name", "authlib-injector-1.2.6-sources.jar"}, {"browser_download_url", "https://g/src.jar"}},
+                                      {{"name", "authlib-injector-1.2.6.jar"}, {"browser_download_url", "https://g/a.jar"}, {"digest", "sha256:AB"}}})}};
+  std::string sha;
+  CHECK(authlib_asset_url(rel, &sha) == "https://g/a.jar" && sha == "ab");
+  CHECK(authlib_asset_url(json::object()).empty() && authlib_asset_url(json{{"assets", json::array({{{"name", "x.zip"}}})}}).empty());
+  fs::path dir = fs::temp_directory_path() / ("lumex-al-" + random_hex(4));
+  fs::create_directories(dir);
+  CHECK(find_authlib_jar(dir).empty());
+  write_file(dir / "authlib-injector-1.2.4.jar", "a"); write_file(dir / "authlib-injector-1.2.5.jar", "b"); write_file(dir / "notes.txt", "c");
+  CHECK(find_authlib_jar(dir).filename() == "authlib-injector-1.2.5.jar");
+  std::error_code ec; fs::remove_all(dir, ec);
+
+  // launch plan: the agent goes right after the memory flags, only for Ely.by accounts
+  Instance inst; inst.id = "t"; inst.name = "t"; inst.mcVersion = "1.20.1";
+  GlobalSettings eff;
+  json merged = {{"mainClass", "Main"}, {"type", "release"}, {"minecraftArguments", "--username ${auth_player_name} --accessToken ${auth_access_token} --userType ${user_type} --uuid ${auth_uuid}"}};
+  LaunchPlan lp = build_launch(inst, eff, a, merged, "/j/java", "/n", jar);
+  size_t agent = 0; for (size_t i = 0; i < lp.argv.size(); i++) if (starts_with(lp.argv[i], "-javaagent:")) agent = i;
+  CHECK(agent > 0 && lp.argv[agent] == authlib_injector_arg(jar) && starts_with(lp.argv[agent - 1], "-Xmx"));
+  std::string joined; for (auto& x : lp.argv) joined += x + " ";
+  CHECK(joined.find("--accessToken tok") != std::string::npos && joined.find("--userType mojang") != std::string::npos);
+  LaunchPlan lo = build_launch(inst, eff, off, merged, "/j/java", "/n", jar);
+  bool any = false; for (auto& x : lo.argv) if (starts_with(x, "-javaagent:")) any = true;
+  CHECK(!any);
+}
+
+static void test_crash() {
+  CHECK(java_for_class_version(65) == 21 && java_for_class_version(61) == 17 && java_for_class_version(52) == 8 && java_for_class_version(3) == 0);
+
+  auto oom = analyze_crash_text("[12:00:01] [Render thread/ERROR]: Unable to launch\\njava.lang.OutOfMemoryError: Java heap space\\n\tat net.minecraft.A.b(A.java:1)\\n");
+  CHECK(has_finding(oom, "oom") && oom[0].level == CrashFinding::Error);
+
+  auto jv = analyze_crash_text("Caused by: java.lang.UnsupportedClassVersionError: net/foo/Bar has been compiled by a more recent version of the Java Runtime (class file version 65.0), this version of the Java Runtime only recognizes class file versions up to 61.0");
+  CHECK(has_finding(jv, "java-version") && jv[0].detail.find("Java 21") != std::string::npos && jv[0].detail.find("Java 17") != std::string::npos);
+
+  auto fab = analyze_crash_text(
+      "net.fabricmc.loader.impl.FormattedException: Some of your mods are incompatible with the game or each other!\n"
+      "A potential solution has been determined:\n"
+      "\t - Install fabric-api, any version.\n"
+      "Unmet dependency listing:\n"
+      "\t - Mod 'Sodium Extra' (sodium-extra) 0.5.0 requires any version of fabric-api, which is missing!\n"
+      "\t - Mod 'Iris' (iris) 1.7 requires version 0.5.8 or later of sodium, which is missing!\n");
+  CHECK(has_finding(fab, "missing-dep"));
+  for (auto& f : fab) if (f.id == "missing-dep") CHECK(f.detail.find("Sodium Extra") != std::string::npos && f.advice.find("Fabric API") != std::string::npos);
+
+  auto forge = analyze_crash_text(
+      "Missing or unsupported mandatory dependencies:\n"
+      "\tMod ID: 'architectury', Requested by: 'create', Expected range: '[9.0,)', Actual version: '[MISSING]'\n"
+      "\tMod ID: 'cloth_config', Requested by: 'jei', Expected range: '[11,)', Actual version: '10.1'\n"
+      "\nsome other line\n");
+  CHECK(has_finding(forge, "missing-dep"));
+  for (auto& f : forge) if (f.id == "missing-dep") CHECK(f.detail.find("architectury") != std::string::npos && f.detail.find("needed by create") != std::string::npos && f.detail.find("10.1") != std::string::npos);
+
+  auto dup = analyze_crash_text("net.fabricmc.loader.impl.discovery.ModResolutionException: Duplicate mod id found: sodium\nFound duplicate mods:\n");
+  CHECK(has_finding(dup, "duplicate-mod"));
+
+  auto mix = analyze_crash_text("[main/FATAL]: Mixin apply for mod lithium failed lithium.mixins.json:gen.Foo from mod lithium -> net.minecraft.Bar: org.spongepowered.asm.mixin.injection.throwables.InvalidInjectionException");
+  CHECK(has_finding(mix, "mixin") && mix[0].detail.find("lithium") != std::string::npos);
+
+  auto sus = analyze_crash_text(
+      "---- Minecraft Crash Report ----\n// Oops\n\nDescription: Ticking entity\n\n-- Suspected Mods --\n\tSuspected Mods: \n\t\tFoo Mod (foomod), Version: 1.2\n\t\t\tfoo.jar\n\nStacktrace:\n");
+  CHECK(has_finding(sus, "suspected"));
+  CHECK(!has_finding(analyze_crash_text("-- Suspected Mods: None --\n"), "suspected"));
+
+  auto gl = analyze_crash_text("[main/ERROR]: GLFW error 65542: WGL: The driver does not appear to support OpenGL");
+  CHECK(has_finding(gl, "opengl"));
+
+  auto hs = analyze_crash_text("#\n# A fatal error has been detected by the Java Runtime Environment:\n#\n#  EXCEPTION_ACCESS_VIOLATION (0xc0000005) at pc=0x00007ff\n# Problematic frame:\n# C  [nvoglv64.dll+0x5a1234]\n#\n");
+  CHECK(has_finding(hs, "jvm-gpu") && !has_finding(hs, "jvm-crash"));
+  CHECK(has_finding(analyze_crash_text("# A fatal error has been detected by the Java Runtime Environment:\n# Problematic frame:\n# V  [jvm.dll+0x1234]\n"), "jvm-crash"));
+
+  auto cls = analyze_crash_text("java.lang.NoSuchMethodError: 'void net.minecraft.client.Foo.bar(int)'\n");
+  CHECK(has_finding(cls, "class-error") && cls[0].level == CrashFinding::Warning);
+
+  CHECK(has_finding(analyze_crash_text("Error occurred during initialization of VM\nCould not reserve enough space for 8388608KB object heap"), "heap-reserve"));
+  CHECK(analyze_crash_text("Everything is fine\nSaved the game\n").empty());
+  CHECK(analyze_crash_text("").empty());
+  // errors are listed before warnings
+  auto mixed = analyze_crash_text("java.lang.NoSuchMethodError: x\njava.lang.OutOfMemoryError: Java heap space\n");
+  CHECK(mixed.size() == 2 && mixed[0].level == CrashFinding::Error);
+
+  std::string red = redact_log("token=abcdef123456789 path C:\\Users\\Ivan\\AppData\\x /home/ivan/.local and /Users/bob/Library", {"abcdef123456789", "short"});
+  CHECK(red.find("abcdef") == std::string::npos && red.find("Ivan") == std::string::npos && red.find("ivan") == std::string::npos && red.find("bob") == std::string::npos);
+  CHECK(red.find("<hidden>") != std::string::npos && red.find("<user>") != std::string::npos);
+
+  // gather: newest crash report from this run wins over latest.log
+  fs::path root = fs::temp_directory_path() / ("ftl-crash-" + random_hex(4));
+  init_paths(root);
+  Instance inst; inst.id = "ci";
+  fs::create_directories(inst.gameDir() / "crash-reports"); fs::create_directories(inst.gameDir() / "logs");
+  write_file(inst.gameDir() / "logs" / "latest.log", "log line\n");
+  std::string src;
+  CHECK(gather_crash_text(inst, 0, &src).find("log line") != std::string::npos && src.find("latest.log") != std::string::npos);
+  write_file(inst.gameDir() / "crash-reports" / "crash-2026.txt", "REPORT\n");
+  CHECK(gather_crash_text(inst, 0, &src).find("REPORT") != std::string::npos && src.find("crash report") != std::string::npos);
+  CHECK(gather_crash_text(inst, (int64_t)time(nullptr) + 3600, &src).find("log line") != std::string::npos);   // report is older than this run
+  fs::remove_all(root);
 }
 
 int main() {
@@ -557,6 +852,13 @@ int main() {
   test_quilt();
   test_java_parse();
   test_i18n();
+  test_server_join();
+  test_mod_filter();
+  test_cf_updates();
+  test_crash();
+  test_updater();
+  test_cf_pack();
+  test_elyby();
   std::cout << (checks - failures) << "/" << checks << " checks passed\n";
   return failures ? 1 : 0;
 }

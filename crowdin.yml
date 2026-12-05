@@ -1,9 +1,0 @@
-# Crowdin project configuration (https://crowdin.com). Source file: English; translations are written back to lang/<code>.json.
-project_id_env: CROWDIN_PROJECT_ID
-api_token_env: CROWDIN_PERSONAL_TOKEN
-base_path: .
-preserve_hierarchy: true
-files:
-  - source: /lang/en.json
-    translation: /lang/%two_letters_code%.json
-    type: json

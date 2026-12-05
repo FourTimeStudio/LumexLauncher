@@ -122,6 +122,18 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Tag must match the version in the code
+        run: |
+          code_ver=$(grep -oP 'kAppVersion = "\K[^"]+' src/util.hpp)
+          tag_ver="${GITHUB_REF_NAME#v}"
+          if [ "$code_ver" != "$tag_ver" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match kAppVersion $code_ver in src/util.hpp (the launcher compares them to offer updates)."
+            exit 1
+          fi
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -130,6 +142,9 @@ jobs:
       - name: Package archives
         run: |
           mkdir -p release_assets
+
+          # artifacts lose the executable bit; the launcher updates itself from these archives
+          chmod +x artifacts/lumex-linux/lum* artifacts/lumex-macos/lum* 2>/dev/null || true
 
           if [ -d "artifacts/lumex-linux" ]; then
             tar -czf release_assets/lumex-linux-x86_64.tar.gz -C artifacts/lumex-linux .
@@ -147,4 +162,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release_assets/*
-          generate_release_notes: true
+          generate_release_notes: true

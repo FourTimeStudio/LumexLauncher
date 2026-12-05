@@ -28,7 +28,7 @@ endif()
 add_library(lumcore STATIC
   src/util.cpp src/http.cpp src/archive.cpp src/settings.cpp src/instance.cpp
   src/java.cpp src/mojang.cpp src/loaders.cpp src/process.cpp src/launch.cpp
-  src/auth.cpp src/skin.cpp src/mods.cpp src/image.cpp src/iconcache.cpp src/modpack.cpp src/worlds.cpp src/i18n.cpp)
+  src/auth.cpp src/skin.cpp src/mods.cpp src/image.cpp src/iconcache.cpp src/modpack.cpp src/worlds.cpp src/i18n.cpp src/crash.cpp src/updater.cpp)
 target_include_directories(lumcore PUBLIC src third_party third_party/nlohmann)
 target_link_libraries(lumcore PUBLIC CURL::libcurl ZLIB::ZLIB Threads::Threads)
 if(WIN32)
@@ -75,11 +75,14 @@ if(MSVC)
 endif()
 target_link_libraries(lumlauncher PRIVATE lumcore imgui)
 
-# ---- tests ----
-enable_testing()
-add_executable(lum-tests tests/tests.cpp)
-target_link_libraries(lum-tests PRIVATE lumcore)
-add_test(NAME core COMMAND lum-tests)
+# ---- tests (opt-in: they are developer tools, not shipped to users) ----
+option(LUMEX_BUILD_TESTS "Build the offline unit tests (lum-tests)" OFF)
+if(LUMEX_BUILD_TESTS)
+  enable_testing()
+  add_executable(lum-tests tests/tests.cpp)
+  target_link_libraries(lum-tests PRIVATE lumcore)
+  add_test(NAME core COMMAND lum-tests)
+endif()
 
 # Optional built-in CurseForge API key (kept out of the source tree):  cmake -DLUMEX_CURSEFORGE_KEY=... ..
 set(LUMEX_CURSEFORGE_KEY "" CACHE STRING "CurseForge API key baked into this build")
@@ -87,11 +90,11 @@ if(LUMEX_CURSEFORGE_KEY)
   target_compile_definitions(lumcore PUBLIC LUMEX_CF_KEY="${LUMEX_CURSEFORGE_KEY}")
 endif()
 
-# Translation files travel next to the executable (Crowdin keeps lang/*.json up to date).
+# Translation files travel next to the executable (lang/*.json hold the translations).
 add_custom_target(lumex_lang ALL
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/lang $<TARGET_FILE_DIR:lumlauncher>/lang
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/assets $<TARGET_FILE_DIR:lumlauncher>/assets
   COMMENT "Copying translations and assets")
 add_dependencies(lumex_lang lumlauncher)
 install(DIRECTORY lang/ DESTINATION lang)
-install(DIRECTORY assets/ DESTINATION assets)
+install(DIRECTORY assets/ DESTINATION assets)

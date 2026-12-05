@@ -6,6 +6,7 @@
 #include "java.hpp"
 #include "loaders.hpp"
 #include "mojang.hpp"
+#include "updater.hpp"
 
 namespace ftl {
 
@@ -37,12 +38,99 @@ static void expand_args(const json& arr, const Features& f, const std::map<std::
   }
 }
 
+ServerAddress parse_server_address(const std::string& text) {
+  ServerAddress a;
+  std::string s = trim(text);
+  if (s.empty()) return a;
+  std::string host = s;
+  int port = 25565;
+  if (s.front() == '[') {                       // [::1]:25565
+    size_t e = s.find(']');
+    if (e == std::string::npos) return a;
+    host = s.substr(1, e - 1);
+    if (e + 1 < s.size()) {
+      if (s[e + 1] != ':') return a;
+      s = s.substr(e + 2);
+      if (s.empty() || s.find_first_not_of("0123456789") != std::string::npos || s.size() > 5) return a;
+      port = atoi(s.c_str());
+    }
+  } else if (std::count(s.begin(), s.end(), ':') > 1) {
+    return a;                                   // bare IPv6 is ambiguous: use [addr]:port
+  } else if (std::count(s.begin(), s.end(), ':') == 1) {
+    size_t c = s.find(':');
+    host = s.substr(0, c);
+    std::string p = s.substr(c + 1);
+    if (p.empty() || p.find_first_not_of("0123456789") != std::string::npos || p.size() > 5) return a;
+    port = atoi(p.c_str());
+  }
+  if (host.empty() || port < 1 || port > 65535) return a;
+  for (char ch : host) if (!(isalnum((unsigned char)ch) || ch == '.' || ch == '-' || ch == '_' || ch == ':')) return a;
+  a.host = host; a.port = port;
+  return a;
+}
+
+std::string authlib_injector_arg(const fs::path& jar) {
+  return "-javaagent:" + jar.string() + "=" + kElyInjectorUrl;
+}
+
+fs::path find_authlib_jar(const fs::path& dir) {
+  std::error_code ec;
+  std::string best;
+  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+    std::string n = it->path().filename().string();
+    if (!starts_with(n, "authlib-injector-") || !ends_with(n, ".jar")) continue;
+    if (best.empty() || n > best) best = n;   // same-length versions sort right; good enough for 1.2.x
+  }
+  return best.empty() ? fs::path() : dir / best;
+}
+
+std::string authlib_asset_url(const json& rel, std::string* sha256) {
+  if (!rel.is_object() || !rel.contains("assets") || !rel["assets"].is_array()) return "";
+  for (auto& a : rel["assets"]) {
+    std::string n = a.value("name", "");
+    if (!starts_with(n, "authlib-injector-") || !ends_with(n, ".jar") || n.find("sources") != std::string::npos) continue;
+    std::string u = a.value("browser_download_url", "");
+    if (!starts_with(u, "https://")) continue;
+    if (sha256) { std::string d = a.value("digest", ""); *sha256 = starts_with(d, "sha256:") ? lower(d.substr(7)) : ""; }
+    return u;
+  }
+  return "";
+}
+
+fs::path ensure_authlib_injector(Progress* p) {
+  fs::path dir = paths().root / "authlib";
+  fs::path have = find_authlib_jar(dir);
+  if (!have.empty()) return have;
+  if (p) p->set_msg("Downloading authlib-injector");
+  std::string url = "https://github.com/yushijinhun/authlib-injector/releases/download/v1.2.5/authlib-injector-1.2.5.jar", sha;
+  HttpResp r = http_get("https://api.github.com/repos/yushijinhun/authlib-injector/releases/latest",
+                        {"Accept: application/vnd.github+json"}, 15);
+  if (r.ok()) {
+    json j = json::parse(r.body, nullptr, false);
+    std::string u = j.is_discarded() ? "" : authlib_asset_url(j, &sha);
+    if (!u.empty()) url = u; else sha.clear();
+  }
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  DlItem it; it.url = url; it.path = (dir / url.substr(url.rfind('/') + 1)).string();
+  std::string err;
+  if (!http_download(it, &err, p)) throw std::runtime_error("cannot download authlib-injector (needed for Ely.by): " + err);
+  fs::path jar = it.path;
+  if (!sha.empty()) {
+    std::string got = sha256_file(jar);
+    if (got != sha) { fs::remove(jar, ec); throw std::runtime_error("authlib-injector download is corrupt (checksum mismatch)"); }
+  }
+  return jar;
+}
+
 LaunchPlan build_launch(const Instance& inst, const GlobalSettings& eff, const Account& acc, const json& merged,
-                        const fs::path& javaExe, const fs::path& nativesDir) {
+                        const fs::path& javaExe, const fs::path& nativesDir, const fs::path& authlibJar) {
   LaunchPlan plan;
   const std::string versionId = inst.versionId.empty() ? inst.mcVersion : inst.versionId;
   Features feat;
   feat.has_custom_resolution = !eff.fullscreen;
+  const ServerAddress server = parse_server_address(inst.settings.joinServer);
+  feat.is_quick_play_multiplayer = server.valid();
 
   // classpath
   std::string cp;
@@ -85,6 +173,7 @@ LaunchPlan build_launch(const Instance& inst, const GlobalSettings& eff, const A
       {"library_directory", paths().libraries().string()},
       {"classpath_separator", std::string(1, cp_sep())},
       {"game_assets", gameAssets.string()},
+      {"quickPlayMultiplayer", server.host.empty() ? "" : (server.host.find(':') != std::string::npos ? "[" + server.host + "]" : server.host) + ":" + std::to_string(server.port)},
   };
 
   // wrapper (e.g. gamemoderun)
@@ -92,6 +181,7 @@ LaunchPlan build_launch(const Instance& inst, const GlobalSettings& eff, const A
   plan.argv.push_back(javaExe.string());
   plan.argv.push_back("-Xms" + std::to_string(eff.minMemMB) + "M");
   plan.argv.push_back("-Xmx" + std::to_string(std::max(eff.maxMemMB, eff.minMemMB)) + "M");
+  if (acc.is_ely() && !authlibJar.empty()) plan.argv.push_back(authlib_injector_arg(authlibJar));
   for (auto& a : split_args(eff.jvmArgs)) plan.argv.push_back(a);
 
   // vanilla log4j config (fixes the log4shell-era versions and quiets the console)
@@ -121,6 +211,14 @@ LaunchPlan build_launch(const Instance& inst, const GlobalSettings& eff, const A
       plan.argv.push_back("--height"); plan.argv.push_back(std::to_string(eff.height));
     }
   }
+  if (server.valid()) {
+    // 1.20+ describes --quickPlayMultiplayer in the version json; older versions take --server/--port.
+    const bool hasQuickPlay = modernArgs && merged["arguments"].contains("game") && merged["arguments"]["game"].dump().find("quickPlayMultiplayer") != std::string::npos;
+    if (!hasQuickPlay) {
+      plan.argv.push_back("--server"); plan.argv.push_back(server.host);
+      plan.argv.push_back("--port"); plan.argv.push_back(std::to_string(server.port));
+    }
+  }
   if (eff.fullscreen) plan.argv.push_back("--fullscreen");
   for (auto& a : split_args(eff.gameArgs)) plan.argv.push_back(a);
 
@@ -138,7 +236,7 @@ LaunchPlan prepare_launch(Instance& inst, const Account& acc, const GlobalSettin
   GlobalSettings eff = effective(global, inst.settings);
   if (inst.mcVersion.empty()) throw std::runtime_error("instance has no Minecraft version");
   if (acc.name.empty()) throw std::runtime_error("no account selected");
-  if (acc.is_ms() && acc.accessToken.empty()) throw std::runtime_error("Microsoft account is not signed in");
+  if (acc.has_token() && acc.accessToken.empty()) throw std::runtime_error(std::string(acc.type_label()) + " account is not signed in");
 
   std::error_code ec;
   fs::create_directories(inst.gameDir(), ec);
@@ -194,8 +292,10 @@ LaunchPlan prepare_launch(Instance& inst, const Account& acc, const GlobalSettin
   }
 
   fs::path java = java_for(merged);
+  fs::path authlib;
+  if (acc.is_ely()) authlib = ensure_authlib_injector(p);
   if (p) { p->set_msg("Ready to launch"); p->frac = 1; }
-  return build_launch(inst, eff, acc, merged, java, natives);
+  return build_launch(inst, eff, acc, merged, java, natives, authlib);
 }
 
 }  // namespace ftl

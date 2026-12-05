@@ -41,6 +41,12 @@ static fs::path find_file(const std::string& code, const std::vector<fs::path>& 
   return {};
 }
 
+size_t i18n_translated_count(const std::map<std::string, std::string>& table) {
+  size_t n = 0;
+  for (auto& [k, v] : table) if (k != "@language" && k != v) n++;
+  return n;
+}
+
 std::vector<Language> i18n_available(const std::vector<fs::path>& dirs) {
   std::vector<Language> out{{"en", "English"}};
   std::set<std::string> seen{"en"};
@@ -53,6 +59,7 @@ std::vector<Language> i18n_available(const std::vector<fs::path>& dirs) {
       std::string name = code;
       std::string txt; read_file(e.path(), txt);
       json j = json::parse(txt, nullptr, false);
+      if (!j.is_object() || i18n_translated_count(i18n_parse(txt)) * 10 < j.size()) continue;   // unfinished stub: hide it
       if (j.is_object() && j.contains("@language") && j["@language"].is_string()) name = j["@language"].get<std::string>();   // optional display name
       out.push_back({code, name});
     }

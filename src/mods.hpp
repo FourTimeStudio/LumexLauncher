@@ -56,6 +56,8 @@ struct InstalledMod {
   std::string source;    // "Modrinth" | "CurseForge" | ""
 };
 std::vector<InstalledMod> list_installed_mods(const Instance& inst);
+// Search box match (pure; tested): case-insensitive substring of the name, file name, version or source. `lowerQuery` is already lower-case.
+bool installed_mod_matches(const InstalledMod& m, const std::string& lowerQuery);
 bool set_mod_enabled(const Instance& inst, const std::string& file, bool enabled);
 bool delete_mod(const Instance& inst, const std::string& file);
 
@@ -79,11 +81,17 @@ std::set<std::string> installed_project_ids(const Instance& inst, ContentType ty
 struct ModUpdate {
   std::string file;         // current file name in mods/
   std::string newFilename, url, sha1, versionName, projectId;
+  std::string source = "Modrinth";   // "Modrinth" | "CurseForge": recorded in mods-meta.json after the update
 };
 // Pure (tested): response of POST /version_files/update, keyed by the sha1 of the installed file.
 std::vector<ModUpdate> parse_modrinth_updates(const json& resp, const std::map<std::string, std::string>& hashToFile);
 // Network: asks Modrinth whether newer releases exist for the installed jars of this instance.
 std::vector<ModUpdate> check_mod_updates(const Instance& inst);
+// Pure (tested): the newest release (versions are newest first) that is newer than `installedFilename`, or nullptr.
+// Pre-releases are only offered when the installed file is itself a pre-release.
+const ModVersion* pick_curseforge_update(const std::vector<ModVersion>& versions, const std::string& installedFilename);
+// Network: CurseForge mods installed through the launcher (mods-meta.json) with a newer release. Needs an API key.
+std::vector<ModUpdate> check_curseforge_updates(const Instance& inst, const std::string& apiKey);
 // Downloads the new file, keeps the enabled/disabled state, removes the old file.
 bool apply_mod_update(const Instance& inst, const ModUpdate& u, Progress* p, std::string* err);
 

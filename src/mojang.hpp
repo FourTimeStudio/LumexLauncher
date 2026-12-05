@@ -25,6 +25,7 @@ fs::path install_game_files(const json& merged, const std::string& versionId, in
 struct Features {
   bool has_custom_resolution = false;
   bool is_demo_user = false;
+  bool is_quick_play_multiplayer = false;
 };
 bool rules_allow(const json& rules, const Features& f);
 // "net.fabricmc:fabric-loader:0.16.0" -> "net/fabricmc/fabric-loader/0.16.0/fabric-loader-0.16.0.jar"

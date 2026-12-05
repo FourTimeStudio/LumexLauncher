@@ -115,6 +115,7 @@ bool rules_allow(const json& rules, const Features& f) {
         bool want = it.value().get<bool>();
         bool have = (it.key() == "has_custom_resolution") ? f.has_custom_resolution
                     : (it.key() == "is_demo_user")         ? f.is_demo_user
+                    : (it.key() == "is_quick_play_multiplayer") ? f.is_quick_play_multiplayer
                                                             : false;
         if (want != have) match = false;
       }

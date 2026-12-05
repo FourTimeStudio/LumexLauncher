@@ -62,6 +62,155 @@ static void copy_tree(const fs::path& from, const fs::path& to) {
   fs::copy(from, to, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
 }
 
+bool parse_curseforge_manifest(const json& m, CfPackInfo& out, std::string* err) {
+  auto fail = [&](const std::string& s) { if (err) *err = s; return false; };
+  out = CfPackInfo();
+  if (!m.is_object() || !m.contains("minecraft") || !m["minecraft"].is_object()) return fail("not a CurseForge modpack (manifest.json has no minecraft section)");
+  const json& mc = m["minecraft"];
+  out.mcVersion = mc.value("version", "");
+  if (out.mcVersion.empty()) return fail("modpack does not specify a Minecraft version");
+  out.name = m.value("name", "");
+  out.version = m.value("version", "");
+  out.author = m.value("author", "");
+  out.overrides = m.value("overrides", "overrides");
+  if (!out.overrides.empty() && !safe_relative_path(out.overrides)) return fail("modpack has an unsafe overrides folder: " + out.overrides);
+  std::string pick;
+  if (mc.contains("modLoaders") && mc["modLoaders"].is_array())
+    for (auto& l : mc["modLoaders"]) {
+      std::string id = l.value("id", "");
+      if (id.empty()) continue;
+      if (pick.empty() || l.value("primary", false)) pick = id;
+    }
+  if (!pick.empty()) {
+    size_t d = pick.find('-');
+    std::string kind = lower(pick.substr(0, d)), ver = d == std::string::npos ? "" : pick.substr(d + 1);
+    if (kind == "forge") out.loader = Loader::Forge;
+    else if (kind == "fabric") out.loader = Loader::Fabric;
+    else if (kind == "neoforge") out.loader = Loader::NeoForge;
+    else if (kind == "quilt") out.loader = Loader::Quilt;
+    else return fail("unsupported mod loader in this modpack: " + pick);
+    if (ver.empty()) return fail("modpack does not specify the loader version: " + pick);
+    out.loaderVersion = ver;
+  }
+  if (m.contains("files") && m["files"].is_array())
+    for (auto& f : m["files"]) {
+      if (!f.is_object() || !f.contains("projectID") || !f.contains("fileID") || !f["projectID"].is_number_integer() || !f["fileID"].is_number_integer()) return fail("modpack has a malformed file entry");
+      out.files.push_back({f["projectID"].get<int64_t>(), f["fileID"].get<int64_t>(), f.value("required", true)});
+    }
+  return true;
+}
+
+std::string cf_class_folder(int classId) {
+  return classId == 12 ? "resourcepacks" : classId == 6552 ? "shaderpacks" : "mods";
+}
+
+std::string cf_cdn_url(int64_t fileId, const std::string& fileName) {
+  return "https://edge.forgecdn.net/files/" + std::to_string(fileId / 1000) + "/" + std::to_string(fileId % 1000) + "/" + url_encode(fileName);
+}
+
+bool resolve_cf_files(const CfPackInfo& info, const json& filesData, const json& modsData,
+                      std::vector<DlItem>& items, std::vector<std::string>& missing, std::string* err) {
+  items.clear(); missing.clear();
+  std::map<int64_t, const json*> byFile;
+  if (filesData.is_array()) for (auto& f : filesData) if (f.is_object() && f.contains("id")) byFile[f["id"].get<int64_t>()] = &f;
+  std::map<int64_t, int> classOf;
+  if (modsData.is_array()) for (auto& m : modsData) if (m.is_object() && m.contains("id")) classOf[m["id"].get<int64_t>()] = m.value("classId", 6);
+  for (auto& cf : info.files) {
+    auto it = byFile.find(cf.fileId);
+    if (it == byFile.end()) { missing.push_back(std::to_string(cf.projectId) + "/" + std::to_string(cf.fileId)); continue; }
+    const json& f = *it->second;
+    std::string name = f.value("fileName", "");
+    if (name.empty() || name.find_first_of("/\\") != std::string::npos || !safe_relative_path(name)) {
+      if (err) *err = "modpack contains an unsafe file name: " + name;
+      return false;
+    }
+    DlItem d;
+    if (f.contains("downloadUrl") && f["downloadUrl"].is_string()) d.url = f["downloadUrl"].get<std::string>();
+    if (d.url.empty()) d.url = cf_cdn_url(cf.fileId, name);
+    if (!starts_with(d.url, "https://")) { if (err) *err = "refusing a non-HTTPS download for " + name; return false; }
+    d.size = f.value("fileLength", (int64_t)0);
+    if (f.contains("hashes") && f["hashes"].is_array())
+      for (auto& h : f["hashes"]) if (h.value("algo", 0) == 1) d.sha1 = lower(h.value("value", ""));
+    auto c = classOf.find(cf.projectId);
+    d.path = cf_class_folder(c == classOf.end() ? 6 : c->second) + "/" + name;
+    items.push_back(d);
+  }
+  return true;
+}
+
+static bool import_curseforge(const fs::path& pack, const std::string& txt, const std::string& cfKey, Progress* p, Instance& out, std::string* err) {
+  auto fail = [&](const std::string& m) { if (err) *err = m; return false; };
+  json mf = json::parse(txt, nullptr, false);
+  CfPackInfo info; std::string e;
+  if (mf.is_discarded() || !parse_curseforge_manifest(mf, info, &e)) return fail(e.empty() ? "invalid modpack manifest" : e);
+  if (!info.files.empty() && cfKey.empty()) return fail("CurseForge needs a free API key to import this pack: Settings > Services.");
+
+  std::vector<DlItem> items;
+  std::vector<std::string> missing;
+  if (!info.files.empty()) {
+    if (p) p->set_msg("Asking CurseForge about " + std::to_string(info.files.size()) + " files");
+    Headers h = {"x-api-key: " + cfKey, "Accept: application/json"};
+    json filesData = json::array(), modsData = json::array();
+    const size_t chunk = 200;
+    for (size_t i = 0; i < info.files.size(); i += chunk) {
+      json fids = json::array(), mids = json::array();
+      for (size_t k = i; k < std::min(info.files.size(), i + chunk); k++) { fids.push_back(info.files[k].fileId); mids.push_back(info.files[k].projectId); }
+      HttpResp r = http_post_json("https://api.curseforge.com/v1/mods/files", json{{"fileIds", fids}}, h);
+      if (!r.ok()) return fail("CurseForge: " + (r.error.empty() ? "HTTP " + std::to_string(r.status) : r.error));
+      json j = json::parse(r.body, nullptr, false);
+      if (j.is_discarded() || !j.contains("data") || !j["data"].is_array()) return fail("CurseForge answered with something unexpected");
+      for (auto& x : j["data"]) filesData.push_back(x);
+      r = http_post_json("https://api.curseforge.com/v1/mods", json{{"modIds", mids}}, h);
+      if (r.ok()) {
+        json m = json::parse(r.body, nullptr, false);
+        if (!m.is_discarded() && m.contains("data") && m["data"].is_array()) for (auto& x : m["data"]) modsData.push_back(x);
+      }   // without class ids everything goes to mods/, which is right for most packs
+    }
+    if (!resolve_cf_files(info, filesData, modsData, items, missing, &e)) return fail(e);
+    if (!missing.empty()) {
+      std::string list;
+      for (size_t i = 0; i < missing.size() && i < 5; i++) list += (i ? ", " : "") + missing[i];
+      return fail(std::to_string(missing.size()) + " file(s) are no longer on CurseForge (project/file ids: " + list + (missing.size() > 5 ? ", ..." : "") + ")");
+    }
+  }
+
+  Instance inst;
+  inst.name = info.name.empty() ? info.mcVersion : info.name;
+  inst.id = InstanceManager::make_id(inst.name);
+  inst.mcVersion = info.mcVersion;
+  inst.loader = info.loader;
+  inst.loaderVersion = info.loaderVersion;
+  std::error_code ec;
+  fs::create_directories(inst.modsDir(), ec);
+  auto rollback = [&](const std::string& m) {
+    std::error_code ec2;
+    if (inst.dir().parent_path() == paths().instances()) fs::remove_all(inst.dir(), ec2);
+    return fail(m);
+  };
+  if (p) p->set_msg("Unpacking " + inst.name);
+  fs::path tmp = paths().root / "tmp" / ("cfpack-" + inst.id);
+  fs::remove_all(tmp, ec);
+  if (!unzip(pack, tmp, &e)) return rollback(e);
+  fs::path game = inst.gameDir();
+  if (!info.overrides.empty()) copy_tree(tmp / info.overrides, game);
+  fs::remove_all(tmp, ec);
+  for (auto& it : items) it.path = (game / it.path).string();
+  if (p) p->set_msg("Downloading " + std::to_string(items.size()) + " files");
+  if (!download_all(items, 6, p, &e)) return rollback("download failed: " + e);
+  inst.save();
+  out = inst;
+  launcher_log().push("[modpack] imported CurseForge pack " + inst.name + " (" + std::to_string(items.size()) + " files)");
+  return true;
+}
+
+bool import_modpack(const fs::path& pack, const std::string& cfKey, Progress* p, Instance& out, std::string* err) {
+  std::string txt;
+  if (zip_read_entry(pack, "modrinth.index.json", txt)) return import_mrpack(pack, p, out, err);
+  if (zip_read_entry(pack, "manifest.json", txt)) return import_curseforge(pack, txt, cfKey, p, out, err);
+  if (err) *err = "this file is neither a Modrinth (.mrpack) nor a CurseForge modpack";
+  return false;
+}
+
 bool import_mrpack(const fs::path& pack, Progress* p, Instance& out, std::string* err) {
   auto fail = [&](const std::string& m) { if (err) *err = m; return false; };
   std::string txt;

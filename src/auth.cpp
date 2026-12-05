@@ -215,4 +215,68 @@ bool ms_refresh_if_needed(Account& a, const std::string& clientId, std::string* 
   }
 }
 
+// ---------------- Ely.by ----------------
+std::string ely_error_text(const json& body, long status) {
+  if (body.is_object()) {
+    std::string m = body.value("errorMessage", "");
+    if (m.empty()) m = body.value("error", "");
+    if (!m.empty()) return m;
+  }
+  return "HTTP " + std::to_string(status);
+}
+
+bool ely_parse_auth(const json& j, const std::string& clientToken, Account& out, std::string* err) {
+  auto fail = [&](const std::string& m) { if (err) *err = m; return false; };
+  if (!j.is_object() || !j.contains("accessToken") || !j["accessToken"].is_string()) return fail("Ely.by answered with something unexpected");
+  json prof = j.contains("selectedProfile") ? j["selectedProfile"] : json();
+  if (!prof.is_object() && j.contains("availableProfiles") && j["availableProfiles"].is_array() && !j["availableProfiles"].empty()) prof = j["availableProfiles"][0];
+  if (!prof.is_object() || prof.value("id", "").empty() || prof.value("name", "").empty()) return fail("this Ely.by account has no Minecraft profile");
+  out.type = "elyby";
+  out.name = prof["name"].get<std::string>();
+  out.uuid = undash_uuid(prof["id"].get<std::string>());
+  out.accessToken = j["accessToken"].get<std::string>();
+  out.refreshToken = j.value("clientToken", clientToken);   // Yggdrasil client token
+  out.expiresAt = 0;
+  out.elyBySkin = true;
+  return true;
+}
+
+void ely_login(const std::string& user, const std::string& password, const std::string& totp, Account& out) {
+  if (trim(user).empty() || password.empty()) throw std::runtime_error("enter your Ely.by e-mail (or username) and password");
+  std::string clientToken = random_hex(16);
+  json body = {{"username", trim(user)}, {"password", trim(totp).empty() ? password : password + ":" + trim(totp)},
+               {"clientToken", clientToken}, {"requestUser", true}};
+  HttpResp r = http_post_json(std::string(kElyAuthServer) + "/auth/authenticate", body);
+  if (!r.error.empty()) throw std::runtime_error("network error: " + r.error);
+  json j = json::parse(r.body, nullptr, false);
+  if (!r.ok()) throw std::runtime_error(ely_error_text(j.is_discarded() ? json() : j, r.status));
+  std::string err;
+  Account a;
+  if (j.is_discarded() || !ely_parse_auth(j, clientToken, a, &err)) throw std::runtime_error(err.empty() ? "Ely.by answered with something unexpected" : err);
+  out = a;
+}
+
+bool ely_refresh_if_needed(Account& a, std::string* err) {
+  if (!a.is_ely()) return true;
+  HttpResp v = http_post_json(std::string(kElyAuthServer) + "/auth/validate", json{{"accessToken", a.accessToken}});
+  if (!v.error.empty()) { log_warn("Ely.by: cannot check the token (" + v.error + "), continuing"); return true; }
+  if (v.status == 204 || v.ok()) return true;
+  HttpResp r = http_post_json(std::string(kElyAuthServer) + "/auth/refresh", json{{"accessToken", a.accessToken}, {"clientToken", a.refreshToken}});
+  if (!r.error.empty()) { log_warn("Ely.by: cannot refresh the token (" + r.error + "), continuing"); return true; }
+  json j = json::parse(r.body, nullptr, false);
+  if (!r.ok()) { if (err) *err = "Ely.by session expired, sign in again (" + ely_error_text(j.is_discarded() ? json() : j, r.status) + ")"; return false; }
+  Account fresh;
+  std::string e;
+  if (j.is_discarded() || !ely_parse_auth(j, a.refreshToken, fresh, &e)) { if (err) *err = e; return false; }
+  a.accessToken = fresh.accessToken;
+  if (!fresh.refreshToken.empty()) a.refreshToken = fresh.refreshToken;
+  return true;
+}
+
+bool account_refresh_if_needed(Account& a, const std::string& msClientId, std::string* err) {
+  if (a.is_ms()) return ms_refresh_if_needed(a, msClientId, err);
+  if (a.is_ely()) return ely_refresh_if_needed(a, err);
+  return true;
+}
+
 }  // namespace ftl

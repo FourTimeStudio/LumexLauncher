@@ -3,7 +3,7 @@
 // Translations. English text is the key: tr("Install") returns the translation of "Install" for the active
 // language, or the English text itself when there is none. Language files are flat JSON objects
 // ({"English text": "translation"}) in <exe folder>/lang/<code>.json or <data folder>/lang/<code>.json,
-// which is the format Crowdin reads and writes.
+// which is easy to edit by hand and to review in a pull request.
 #pragma once
 #include "util.hpp"
 
@@ -28,5 +28,7 @@ const std::string& i18n_current();
 // Translates `key`. Text after "##" (ImGui widget id) is kept untouched. The returned pointer stays valid
 // for the whole run, so it is safe to hand to ImGui.
 const char* tr(const char* key);
+// Strings whose translation differs from the English key (pure; tested). Used to hide unfinished language stubs.
+size_t i18n_translated_count(const std::map<std::string, std::string>& table);
 
 }  // namespace ftl

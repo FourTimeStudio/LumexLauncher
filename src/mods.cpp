@@ -329,6 +329,13 @@ std::vector<InstalledMod> list_installed_mods(const Instance& inst) {
   return out;
 }
 
+bool installed_mod_matches(const InstalledMod& m, const std::string& q) {
+  if (q.empty()) return true;
+  for (const std::string* s : {&m.name, &m.file, &m.version, &m.source})
+    if (lower(*s).find(q) != std::string::npos) return true;
+  return false;
+}
+
 bool set_mod_enabled(const Instance& inst, const std::string& file, bool enabled) {
   if (file.find('/') != std::string::npos || file.find('\\') != std::string::npos || file.find("..") != std::string::npos) return false;
   fs::path from = inst.modsDir() / file, to;
@@ -406,6 +413,41 @@ std::vector<ModUpdate> check_mod_updates(const Instance& inst) {
   return parse_modrinth_updates(resp, hashToFile);
 }
 
+const ModVersion* pick_curseforge_update(const std::vector<ModVersion>& vs, const std::string& installed) {
+  const ModVersion* cur = nullptr;
+  for (auto& v : vs) if (v.file.filename == installed) { cur = &v; break; }
+  if (!cur) return nullptr;                       // installed file is not a known release of this project for this instance
+  for (auto& v : vs) {
+    if (&v == cur) break;                         // everything after this point is older (or equal)
+    if (v.date <= cur->date) continue;
+    if (v.type != "release" && cur->type == "release") continue;
+    return &v;
+  }
+  return nullptr;
+}
+
+std::vector<ModUpdate> check_curseforge_updates(const Instance& inst, const std::string& apiKey) {
+  std::vector<ModUpdate> out;
+  json meta = load_json(meta_path(inst), json::object());
+  if (!meta.is_object() || apiKey.empty()) return out;
+  for (auto& [base, v] : meta.items()) {
+    if (!v.is_object() || v.value("source", "") != "CurseForge" || !v.contains("id") || !v["id"].is_string()) continue;
+    std::string onDisk;
+    for (const char* suffix : {"", ".disabled"}) if (fs::exists(inst.modsDir() / (base + suffix))) { onDisk = base + suffix; break; }
+    if (onDisk.empty()) continue;
+    std::vector<ModVersion> vs;
+    try { vs = list_mod_versions(inst, ModSource::CurseForge, v["id"].get<std::string>(), apiKey, ContentType::Mod); }
+    catch (const std::exception& e) { log_warn("CurseForge update check failed for " + base + ": " + e.what()); continue; }
+    if (const ModVersion* n = pick_curseforge_update(vs, base)) {
+      ModUpdate u;
+      u.file = onDisk; u.newFilename = n->file.filename; u.url = n->file.url; u.sha1 = n->file.sha1;
+      u.versionName = n->file.versionName; u.projectId = v["id"].get<std::string>(); u.source = "CurseForge";
+      out.push_back(u);
+    }
+  }
+  return out;
+}
+
 bool apply_mod_update(const Instance& inst, const ModUpdate& u, Progress* p, std::string* err) {
   auto fail = [&](const std::string& m) { if (err) *err = m; return false; };
   if (!safe_mod_filename(u.newFilename) || u.file.empty() || u.file.find('/') != std::string::npos || u.file.find('\\') != std::string::npos || u.file.find("..") != std::string::npos)
@@ -421,7 +463,7 @@ bool apply_mod_update(const Instance& inst, const ModUpdate& u, Progress* p, std
   json meta = load_json(meta_path(inst), json::object());
   std::string oldBase = wasDisabled ? u.file.substr(0, u.file.size() - 9) : u.file;
   meta.erase(oldBase);
-  meta[u.newFilename] = {{"source", "Modrinth"}, {"id", u.projectId}, {"version", u.versionName}};
+  meta[u.newFilename] = {{"source", u.source}, {"id", u.projectId}, {"version", u.versionName}};
   save_json(meta_path(inst), meta);
   return true;
 }

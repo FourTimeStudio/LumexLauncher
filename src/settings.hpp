@@ -40,6 +40,8 @@ struct GlobalSettings {
   // UI
   float uiScale = 1.0f;
   std::string theme = "dark";   // dark | light
+  bool checkUpdates = true;       // look for a new launcher release on start
+  std::string skippedUpdate;      // version the user chose to ignore
   bool autoInstallDeps = true;  // install required dependencies without asking
   bool animations = true;       // hover / page / theme transitions
   std::string selectedAccount;
@@ -57,6 +59,7 @@ struct InstanceSettings {
   std::optional<std::string> javaPath;
   std::optional<int> minMemMB, maxMemMB;
   std::optional<std::string> jvmArgs, gameArgs;
+  std::string joinServer;   // "host[:port]": connect to this server right after the game starts (not an override)
   std::optional<int> width, height;
   std::optional<bool> fullscreen;
   std::optional<std::string> wrapper, preLaunch, postExit, envVars;

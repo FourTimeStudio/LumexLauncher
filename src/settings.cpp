@@ -28,7 +28,7 @@ json GlobalSettings::to_json() const {
   j["downloadThreads"] = downloadThreads; j["verifyHashes"] = verifyHashes;
   j["showSnapshots"] = showSnapshots; j["showOldVersions"] = showOldVersions; j["language"] = language;
   j["curseforgeKey"] = curseforgeKey; j["msClientId"] = msClientId; j["elyBySkins"] = elyBySkins;
-  j["uiScale"] = uiScale; j["theme"] = theme; j["animations"] = animations; j["autoInstallDeps"] = autoInstallDeps;
+  j["uiScale"] = uiScale; j["theme"] = theme; j["animations"] = animations; j["autoInstallDeps"] = autoInstallDeps; j["checkUpdates"] = checkUpdates; j["skippedUpdate"] = skippedUpdate;
   j["selectedAccount"] = selectedAccount; j["lastInstance"] = lastInstance;
   return j;
 }
@@ -49,7 +49,7 @@ GlobalSettings GlobalSettings::from_json(const json& j) {
 #endif
   get(j, "msClientId", s.msClientId); if (s.msClientId.empty()) s.msClientId = kDefaultMsClientId;
   get(j, "elyBySkins", s.elyBySkins);
-  get(j, "uiScale", s.uiScale); get(j, "theme", s.theme); get(j, "animations", s.animations); get(j, "autoInstallDeps", s.autoInstallDeps);
+  get(j, "uiScale", s.uiScale); get(j, "theme", s.theme); get(j, "animations", s.animations); get(j, "autoInstallDeps", s.autoInstallDeps); get(j, "checkUpdates", s.checkUpdates); get(j, "skippedUpdate", s.skippedUpdate);
   get(j, "selectedAccount", s.selectedAccount); get(j, "lastInstance", s.lastInstance);
   if (s.maxMemMB < 256) s.maxMemMB = 256;
   if (s.minMemMB < 64) s.minMemMB = 64;
@@ -64,6 +64,7 @@ json InstanceSettings::to_json() const {
   put_opt(j, "autoJava", autoJava); put_opt(j, "javaPath", javaPath);
   put_opt(j, "minMemMB", minMemMB); put_opt(j, "maxMemMB", maxMemMB);
   put_opt(j, "jvmArgs", jvmArgs); put_opt(j, "gameArgs", gameArgs);
+  if (!joinServer.empty()) j["joinServer"] = joinServer;
   put_opt(j, "width", width); put_opt(j, "height", height); put_opt(j, "fullscreen", fullscreen);
   put_opt(j, "wrapper", wrapper); put_opt(j, "preLaunch", preLaunch); put_opt(j, "postExit", postExit);
   put_opt(j, "envVars", envVars); put_opt(j, "showConsoleOnLaunch", showConsoleOnLaunch);
@@ -75,6 +76,7 @@ InstanceSettings InstanceSettings::from_json(const json& j) {
   get_opt(j, "autoJava", s.autoJava); get_opt(j, "javaPath", s.javaPath);
   get_opt(j, "minMemMB", s.minMemMB); get_opt(j, "maxMemMB", s.maxMemMB);
   get_opt(j, "jvmArgs", s.jvmArgs); get_opt(j, "gameArgs", s.gameArgs);
+  s.joinServer = j.value("joinServer", "");
   get_opt(j, "width", s.width); get_opt(j, "height", s.height); get_opt(j, "fullscreen", s.fullscreen);
   get_opt(j, "wrapper", s.wrapper); get_opt(j, "preLaunch", s.preLaunch); get_opt(j, "postExit", s.postExit);
   get_opt(j, "envVars", s.envVars); get_opt(j, "showConsoleOnLaunch", s.showConsoleOnLaunch);
