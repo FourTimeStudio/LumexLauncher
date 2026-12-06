@@ -303,6 +303,12 @@ static fs::path data_root_for(const char* app) {
   return fs::path(".") / app;
 #endif
 }
+fs::path portable_root(const fs::path& exeDir) {
+  std::error_code ec;
+  if (exeDir.empty() || !fs::exists(exeDir / "portable.txt", ec)) return {};
+  return exeDir / "data";
+}
+
 fs::path default_data_root() {
   fs::path nw = data_root_for(kAppName), old = data_root_for(kOldAppName);
   std::error_code ec;

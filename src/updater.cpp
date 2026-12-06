@@ -52,6 +52,7 @@ int compare_versions(const std::string& a, const std::string& b) {
 
 std::string update_asset_name() {
   std::string os = os_name(), arch = os_arch();
+  if (os == "linux" && !appimage_path().empty()) return arch == "aarch64" ? "Lumex-Launcher-aarch64.AppImage" : "Lumex-Launcher-x86_64.AppImage";
   if (os == "windows") return "lumex-windows-x64.zip";
   if (os == "osx") return "lumex-macos.tar.gz";
   return arch == "aarch64" ? "lumex-linux-aarch64.tar.gz" : "lumex-linux-x86_64.tar.gz";
@@ -215,6 +216,43 @@ void cleanup_old_files(const fs::path& installDir) {
   for (auto& p : olds) fs::remove(p, ec);
 }
 
+// ---------- AppImage ----------
+fs::path appimage_path() {
+#ifdef _WIN32
+  return {};
+#else
+  const char* a = getenv("APPIMAGE");
+  if (!a || !*a) return {};
+  std::error_code ec;
+  fs::path p(a);
+  return fs::is_regular_file(p, ec) ? p : fs::path();
+#endif
+}
+
+bool apply_appimage_update(const fs::path& newFile, const fs::path& appimage, std::string* err) {
+  std::error_code ec;
+  if (!fs::is_regular_file(newFile, ec) || fs::file_size(newFile, ec) < 1024) { if (err) *err = "the downloaded AppImage is missing or empty"; return false; }
+  fs::path old = appimage; old += ".old";
+  fs::path stage = appimage; stage += ".new";
+  fs::remove(stage, ec);
+  fs::copy_file(newFile, stage, fs::copy_options::overwrite_existing, ec);   // copy: the download folder may be on another filesystem
+  if (ec) { if (err) *err = "cannot write next to the AppImage (" + ec.message() + "). Move it to a folder you own."; return false; }
+#ifndef _WIN32
+  fs::permissions(stage, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec | fs::perms::others_read | fs::perms::others_exec, fs::perm_options::replace, ec);
+#endif
+  fs::remove(old, ec);
+  fs::rename(appimage, old, ec);      // the running image stays valid: its inode lives on
+  if (ec) { fs::remove(stage, ec); if (err) *err = "cannot replace the AppImage: " + ec.message(); return false; }
+  fs::rename(stage, appimage, ec);
+  if (ec) {
+    std::error_code e2;
+    fs::rename(old, appimage, e2);   // put the old one back
+    if (err) *err = "cannot put the new AppImage in place: " + ec.message();
+    return false;
+  }
+  return true;
+}
+
 // ---------- process / install folder ----------
 fs::path self_exe() {
 #ifdef _WIN32
@@ -245,6 +283,7 @@ bool dir_writable(const fs::path& dir) {
 
 bool relaunch_self(const std::vector<std::string>& args) {
   fs::path exe = self_exe();
+  if (fs::path ai = appimage_path(); !ai.empty()) exe = ai;   // start the (new) AppImage, not the program inside the old mount
   if (exe.empty()) return false;
 #ifdef _WIN32
   std::wstring cmd = L"\"" + exe.wstring() + L"\"";

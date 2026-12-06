@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LumexLauncher VERSION 0.1.0 LANGUAGES CXX)
+project(LumexLauncher VERSION 0.1.4 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
@@ -28,11 +28,11 @@ endif()
 add_library(lumcore STATIC
   src/util.cpp src/http.cpp src/archive.cpp src/settings.cpp src/instance.cpp
   src/java.cpp src/mojang.cpp src/loaders.cpp src/process.cpp src/launch.cpp
-  src/auth.cpp src/skin.cpp src/mods.cpp src/image.cpp src/iconcache.cpp src/modpack.cpp src/worlds.cpp src/i18n.cpp src/crash.cpp src/updater.cpp src/theme.cpp src/headless.cpp src/packs.cpp src/packfiles.cpp)
+  src/auth.cpp src/skin.cpp src/mods.cpp src/image.cpp src/iconcache.cpp src/modpack.cpp src/worlds.cpp src/i18n.cpp src/crash.cpp src/updater.cpp src/theme.cpp src/headless.cpp src/packs.cpp src/packfiles.cpp src/servers.cpp src/secrets.cpp src/discord.cpp)
 target_include_directories(lumcore PUBLIC src third_party third_party/nlohmann)
 target_link_libraries(lumcore PUBLIC CURL::libcurl ZLIB::ZLIB Threads::Threads)
 if(WIN32)
-  target_link_libraries(lumcore PUBLIC shell32)
+  target_link_libraries(lumcore PUBLIC shell32 ws2_32 crypt32)
 endif()
 
 if(TARGET WebP::webp)
@@ -102,6 +102,12 @@ if(LUMEX_CURSEFORGE_KEY)
   target_compile_definitions(lumcore PUBLIC LUMEX_CF_KEY="${LUMEX_CURSEFORGE_KEY}")
 endif()
 
+# Optional Discord application id for Rich Presence (not secret):  cmake -DLUMEX_DISCORD_CLIENT_ID=123... ..
+set(LUMEX_DISCORD_CLIENT_ID "" CACHE STRING "Discord application id for Rich Presence")
+if(LUMEX_DISCORD_CLIENT_ID)
+  target_compile_definitions(lumcore PUBLIC LUMEX_DISCORD_ID="${LUMEX_DISCORD_CLIENT_ID}")
+endif()
+
 # Translation files travel next to the executable (lang/*.json hold the translations).
 add_custom_target(lumex_lang ALL
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/lang $<TARGET_FILE_DIR:lumlauncher>/lang
@@ -109,4 +115,4 @@ add_custom_target(lumex_lang ALL
   COMMENT "Copying translations and assets")
 add_dependencies(lumex_lang lumlauncher)
 install(DIRECTORY lang/ DESTINATION lang)
-install(DIRECTORY assets/ DESTINATION assets)
+install(DIRECTORY assets/ DESTINATION assets)

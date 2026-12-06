@@ -21,6 +21,16 @@
 #include "headless.hpp"
 #include "packs.hpp"
 #include "packfiles.hpp"
+#include "servers.hpp"
+#include "secrets.hpp"
+#include "discord.hpp"
+#ifndef _WIN32
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#endif
 #include "worlds.hpp"
 
 using namespace ftl;
@@ -1029,6 +1039,277 @@ static void test_packfiles() {
   fs::remove_all(tmp);
 }
 
+static void test_servers() {
+  // NBT round trip with unknown fields preserved
+  ServerEntry a; a.name = "My Server"; a.ip = "mc.example.com:25565";
+  ServerEntry b; b.name = "Other"; b.ip = "10.0.0.5"; b.hidden = true;
+  std::string dat = serialize_servers_dat({a, b});
+  auto back = parse_servers_dat(dat);
+  CHECK(back.size() == 2 && back[0].name == "My Server" && back[0].ip == "mc.example.com:25565" && back[1].hidden && back[1].ip == "10.0.0.5");
+  Nbt extra; extra.type = Nbt::String; extra.str = "iconbase64";
+  back[0].raw.fields.emplace_back("icon", extra);
+  Nbt acc; acc.type = Nbt::Byte; acc.num = 1;
+  back[0].raw.fields.emplace_back("acceptTextures", acc);
+  back[0].name = "Renamed";
+  auto again = parse_servers_dat(serialize_servers_dat(back));
+  CHECK(again.size() == 2 && again[0].name == "Renamed");
+  CHECK(again[0].raw.find("icon") && again[0].raw.find("icon")->str == "iconbase64");
+  CHECK(again[0].raw.find("acceptTextures") && again[0].raw.find("acceptTextures")->num == 1);
+  // garbage never crashes
+  CHECK(parse_servers_dat("").empty());
+  CHECK(parse_servers_dat("not nbt at all").empty());
+  CHECK(parse_servers_dat(dat.substr(0, dat.size() / 2)).empty());
+  for (size_t cut = 0; cut < dat.size(); cut += 3) parse_servers_dat(dat.substr(0, cut));
+  std::string evil = dat; for (size_t i = 8; i < 14 && i < evil.size(); i++) evil[i] = (char)0xFF;
+  parse_servers_dat(evil);
+  // file level
+  fs::path tmp = fs::temp_directory_path() / ("ftl-test-srv-" + random_hex(4));
+  init_paths(tmp);
+  std::string id = instances().create("Srv", "1.20.1", Loader::Vanilla, "");
+  Instance* inst = instances().find(id);
+  CHECK(read_servers(*inst).empty());
+  CHECK(write_servers(*inst, {a, b}));
+  CHECK(read_servers(*inst).size() == 2);
+  CHECK(write_servers(*inst, {a}));
+  CHECK(read_servers(*inst).size() == 1 && fs::exists(servers_dat_path(*inst).string() + "_old"));
+  fs::remove_all(tmp);
+
+  // MOTD / status parsing
+  CHECK(motd_plain_text(json("\xC2\xA7" "aHello \xC2\xA7" "lWorld")) == "Hello World");
+  CHECK(motd_plain_text(json::parse(R"({"text":"A","extra":[{"text":"B"},"C"]})")) == "ABC");
+  ServerStatus st = parse_status_json(R"({"version":{"name":"Paper 1.20.1","protocol":763},"players":{"max":100,"online":7},"description":{"text":"Hi\nthere"}})");
+  CHECK(st.ok && st.online == 7 && st.max == 100 && st.version == "Paper 1.20.1" && st.motd == "Hi there");
+  CHECK(!parse_status_json("garbage").ok);
+  std::string pk = status_request_packets("example.com", 25565);
+  CHECK(!pk.empty() && (uint8_t)pk[0] == pk.size() - 1 - 2 && pk.find("example.com") != std::string::npos);   // first packet length covers the handshake
+  CHECK(pk.substr(pk.size() - 2) == std::string("\x01\x00", 2));
+
+#ifndef _WIN32
+  // live ping against a tiny fake server on loopback
+  int ls = socket(AF_INET, SOCK_STREAM, 0);
+  int one = 1; setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  sockaddr_in sa{}; sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK); sa.sin_port = 0;
+  CHECK(bind(ls, (sockaddr*)&sa, sizeof sa) == 0 && listen(ls, 1) == 0);
+  socklen_t sl = sizeof sa; getsockname(ls, (sockaddr*)&sa, &sl);
+  int port = ntohs(sa.sin_port);
+  std::thread srv([ls] {
+    int c = accept(ls, nullptr, nullptr);
+    char buf[256];
+    size_t got = 0;
+    // read handshake + status request (we know the lengths: parse the two length-prefixed packets)
+    auto rd = [&](size_t n) { while (got < n) { ssize_t r = recv(c, buf + got, n - got, 0); if (r <= 0) return; got += (size_t)r; } };
+    rd(1); size_t l1 = (uint8_t)buf[0]; got = 0; rd(l1);
+    got = 0; rd(1); size_t l2 = (uint8_t)buf[0]; got = 0; rd(l2);
+    std::string js = R"({"version":{"name":"Test 1.20"},"players":{"max":20,"online":3},"description":"\u00a7bFake \u00a7rserver"})";
+    std::string body; body.push_back(0); body.push_back((char)js.size()); body += js;   // js.size() < 128 -> 1 byte varint
+    std::string out; out.push_back((char)body.size()); out += body;
+    send(c, out.data(), out.size(), 0);
+    got = 0; rd(1); size_t l3 = (uint8_t)buf[0]; got = 0; rd(l3);   // ping packet
+    std::string pong; pong.push_back(9); pong.append(buf, 9);
+    send(c, pong.data(), pong.size(), 0);
+    close(c);
+  });
+  ServerStatus live = ping_server("127.0.0.1", port, 3000);
+  srv.join();
+  close(ls);
+  CHECK(live.ok && live.online == 3 && live.max == 20 && live.version == "Test 1.20" && live.motd == "Fake server" && live.latencyMs >= 0);
+#endif
+  CHECK(!ping_server("127.0.0.1", 1, 500).ok);   // nothing listens there
+}
+
+static void test_portable() {
+  fs::path tmp = fs::temp_directory_path() / ("ftl-test-port-" + random_hex(4));
+  fs::create_directories(tmp);
+  CHECK(portable_root(tmp).empty());
+  CHECK(portable_root(fs::path()).empty());
+  write_file(tmp / "portable.txt", "");
+  CHECK(portable_root(tmp) == tmp / "data");
+  fs::remove_all(tmp);
+}
+
+static std::string hex_of(const std::string& s) {
+  static const char* h = "0123456789abcdef";
+  std::string o;
+  for (unsigned char c : s) { o += h[c >> 4]; o += h[c & 15]; }
+  return o;
+}
+static std::string unhex(const std::string& h) {
+  std::string o;
+  for (size_t i = 0; i + 1 < h.size(); i += 2) o.push_back((char)std::stoi(h.substr(i, 2), nullptr, 16));
+  return o;
+}
+
+static void test_secrets() {
+  // base64
+  CHECK(base64_encode("") == "" && base64_encode("f") == "Zg==" && base64_encode("fo") == "Zm8=" && base64_encode("foo") == "Zm9v" && base64_encode("foobar") == "Zm9vYmFy");
+  std::string d;
+  CHECK(base64_decode("Zm9vYg==", d) && d == "foob");
+  CHECK(!base64_decode("Zm9", d) && !base64_decode("Zm9v!A==", d) && !base64_decode("Zg==Zg==", d));
+  // RFC 8439 section 2.8.2 test vector
+  std::string key = unhex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+  std::string nonce = unhex("070000004041424344454647");
+  std::string aad = unhex("50515253c0c1c2c3c4c5c6c7");
+  std::string pt = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+  std::string sealed = chacha20poly1305_seal(key, nonce, aad, pt);
+  CHECK(hex_of(sealed.substr(0, 16)) == "d31a8d34648e60db7b86afbc53ef7ec2");
+  CHECK(hex_of(sealed.substr(sealed.size() - 16)) == "1ae10b594f09e26a7e902ecbd0600691");
+  std::string back;
+  CHECK(chacha20poly1305_open(key, nonce, aad, sealed, back) && back == pt);
+  std::string bad = sealed; bad[3] ^= 1;
+  CHECK(!chacha20poly1305_open(key, nonce, aad, bad, back) && back.empty());
+  CHECK(!chacha20poly1305_open(key, nonce, "other", sealed, back));
+  for (size_t n : {0, 1, 15, 16, 17, 63, 64, 65, 200}) {
+    std::string p(n, 'q');
+    std::string s = chacha20poly1305_seal(key, nonce, "", p);
+    std::string r;
+    CHECK(s.size() == n + 16 && chacha20poly1305_open(key, nonce, "", s, r) && r == p);
+  }
+
+  // protect / unprotect and the accounts file
+  fs::path tmp = fs::temp_directory_path() / ("ftl-test-sec-" + random_hex(4));
+  init_paths(tmp);
+  CHECK(secret_protect("") == "");
+  std::string enc = secret_protect("super-secret-token");
+  CHECK(secret_is_protected(enc) && enc.find("super-secret-token") == std::string::npos);
+  CHECK(secret_protect(enc) == enc);   // never double-encrypts
+  std::string plain;
+  CHECK(secret_unprotect(enc, plain) && plain == "super-secret-token");
+  CHECK(secret_unprotect("legacy-plain", plain) && plain == "legacy-plain");
+  CHECK(secret_unprotect("", plain) && plain.empty());
+  CHECK(!secret_unprotect("enc1:key:@@@@", plain));
+  CHECK(!secret_unprotect("enc1:nonsense", plain));
+  CHECK(!secret_unprotect("enc1:future:AAAA", plain));
+  Account acc; acc.id = "a1"; acc.type = "microsoft"; acc.name = "Steve"; acc.accessToken = "ACCESS-123"; acc.refreshToken = "REFRESH-456";
+  accounts().all().clear();
+  accounts().all().push_back(acc);
+  accounts().save();
+  std::string raw; read_file(paths().accounts(), raw);
+  CHECK(raw.find("ACCESS-123") == std::string::npos && raw.find("REFRESH-456") == std::string::npos && raw.find("Steve") != std::string::npos);
+  accounts().load();
+  CHECK(accounts().all().size() == 1 && accounts().all()[0].accessToken == "ACCESS-123" && accounts().all()[0].refreshToken == "REFRESH-456");
+  // an old file with plain tokens is read and then rewritten encrypted
+  json legacy; legacy["accounts"] = json::array({{{"id", "a2"}, {"type", "microsoft"}, {"name", "Old"}, {"accessToken", "PLAIN-AT"}, {"refreshToken", "PLAIN-RT"}}});
+  save_json(paths().accounts(), legacy);
+  accounts().load();
+  CHECK(accounts().all()[0].accessToken == "PLAIN-AT");
+  read_file(paths().accounts(), raw);
+  CHECK(raw.find("PLAIN-AT") == std::string::npos && raw.find("PLAIN-RT") == std::string::npos);
+  // damaged token = signed out, not a crash
+  json dmg; dmg["accounts"] = json::array({{{"id", "a3"}, {"type", "microsoft"}, {"name", "X"}, {"accessToken", "enc1:key:AAAA"}, {"refreshToken", "enc1:zzz"}}});
+  save_json(paths().accounts(), dmg);
+  accounts().load();
+  CHECK(accounts().all().size() == 1 && accounts().all()[0].accessToken.empty() && accounts().all()[0].refreshToken.empty());
+  fs::remove_all(tmp);
+}
+
+static void test_appimage_update() {
+  fs::path tmp = fs::temp_directory_path() / ("ftl-test-ai-" + random_hex(4));
+  fs::create_directories(tmp);
+  fs::path img = tmp / "Lumex.AppImage", fresh = tmp / "dl" / "new.AppImage";
+  write_file(img, std::string(2000, 'o'));
+  write_file(fresh, std::string(3000, 'n'));
+  std::string err;
+  CHECK(apply_appimage_update(fresh, img, &err));
+  std::string got; read_file(img, got);
+  CHECK(got.size() == 3000 && got[0] == 'n');
+  std::string old; read_file(fs::path(img.string() + ".old"), old);
+  CHECK(old.size() == 2000);
+#ifndef _WIN32
+  CHECK((fs::status(img).permissions() & fs::perms::owner_exec) != fs::perms::none);
+#endif
+  CHECK(!fs::exists(fs::path(img.string() + ".new")));
+  // a missing / tiny download changes nothing
+  CHECK(!apply_appimage_update(tmp / "nope", img, &err));
+  write_file(tmp / "tiny", "x");
+  CHECK(!apply_appimage_update(tmp / "tiny", img, &err));
+  read_file(img, got);
+  CHECK(got.size() == 3000);
+  fs::remove_all(tmp);
+}
+
+static void test_discord() {
+  std::string f = discord_frame(1, "{\"a\":1}");
+  CHECK(f.size() == 8 + 7 && f[0] == 1 && f[4] == 7);
+  std::string buf = f + discord_frame(3, "x");
+  uint32_t op = 0; std::string js; bool bad = false;
+  CHECK(discord_take_frame(buf, op, js, &bad) && op == 1 && js == "{\"a\":1}" && !bad);
+  CHECK(discord_take_frame(buf, op, js, &bad) && op == 3 && js == "x" && buf.empty());
+  std::string part = f.substr(0, 10);
+  CHECK(!discord_take_frame(part, op, js, &bad) && !bad && part.size() == 10);   // incomplete: kept
+  std::string huge = discord_frame(1, "x"); huge[7] = 0x7f;                         // absurd length
+  CHECK(!discord_take_frame(huge, op, js, &bad) && bad);
+
+  DiscordActivity a; a.active = true; a.details = "Playing Fabulously"; a.state = "Minecraft 1.20.1"; a.startTime = 1700000000; a.largeImage = "logo"; a.largeText = "Lumex";
+  json cmd = discord_set_activity(a, 42, "n1");
+  CHECK(cmd["cmd"] == "SET_ACTIVITY" && cmd["nonce"] == "n1" && cmd["args"]["pid"] == 42);
+  CHECK(cmd["args"]["activity"]["details"] == "Playing Fabulously" && cmd["args"]["activity"]["timestamps"]["start"] == 1700000000);
+  CHECK(cmd["args"]["activity"]["assets"]["large_image"] == "logo");
+  DiscordActivity off;
+  CHECK(!discord_set_activity(off, 1, "n")["args"].contains("activity"));
+  a.details = std::string(300, 'x');
+  CHECK(discord_set_activity(a, 1, "n")["args"]["activity"]["details"].get<std::string>().size() == 120);
+  CHECK(!discord_ipc_candidates().empty());
+
+#ifndef _WIN32
+  // fake Discord on a unix socket: READY after the handshake, then we expect SET_ACTIVITY frames
+  fs::path dir = fs::temp_directory_path() / ("ftl-dc-" + random_hex(3));
+  fs::create_directories(dir);
+  std::string sockPath = (dir / "discord-ipc-0").string();
+  int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+  sockaddr_un sa{}; sa.sun_family = AF_UNIX; strncpy(sa.sun_path, sockPath.c_str(), sizeof sa.sun_path - 1);
+  CHECK(bind(ls, (sockaddr*)&sa, sizeof sa) == 0 && listen(ls, 1) == 0);
+  std::vector<std::string> seen;
+  std::mutex sm;
+  std::thread srv([&] {
+    int c = accept(ls, nullptr, nullptr);
+    if (c < 0) return;
+    std::string rx;
+    bool ready = false;
+    timeval tv{3, 0}; setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    for (;;) {
+      char b[1024];
+      ssize_t n = recv(c, b, sizeof b, 0);
+      if (n <= 0) break;
+      rx.append(b, (size_t)n);
+      uint32_t o; std::string j;
+      while (discord_take_frame(rx, o, j)) {
+        { std::lock_guard<std::mutex> l(sm); seen.push_back(std::to_string(o) + ":" + j); }
+        if (o == 0 && !ready) {
+          ready = true;
+          std::string r = discord_frame(1, R"({"cmd":"DISPATCH","evt":"READY","data":{"v":1}})");
+          send(c, r.data(), r.size(), 0);
+        }
+      }
+    }
+    close(c);
+  });
+  DiscordRpc rpc;
+  DiscordActivity act; act.active = true; act.details = "Playing X"; act.state = "1.20.1";
+  rpc.set(act);
+  rpc.start("123456789", sockPath);
+  for (int i = 0; i < 100; i++) { { std::lock_guard<std::mutex> l(sm); if (seen.size() >= 2) break; } std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+  CHECK(rpc.connected());
+  act.details = "Playing Y";
+  rpc.set(act);
+  for (int i = 0; i < 100; i++) { { std::lock_guard<std::mutex> l(sm); if (seen.size() >= 3) break; } std::this_thread::sleep_for(std::chrono::milliseconds(50)); }
+  rpc.stop();   // clears the status
+  shutdown(ls, SHUT_RDWR);
+  srv.join();
+  close(ls);
+  {
+    std::lock_guard<std::mutex> l(sm);
+    CHECK(seen.size() >= 4);
+    if (seen.size() >= 4) {
+      CHECK(seen[0].rfind("0:", 0) == 0 && seen[0].find("123456789") != std::string::npos);
+      CHECK(seen[1].rfind("1:", 0) == 0 && seen[1].find("Playing X") != std::string::npos);
+      CHECK(seen[2].find("Playing Y") != std::string::npos);
+      CHECK(seen.back().find("activity") == std::string::npos && seen.back().find("SET_ACTIVITY") != std::string::npos);   // cleared on exit
+    }
+  }
+  fs::remove_all(dir);
+#endif
+}
+
 int main() {
   test_strings_hash();
   test_rules_libs();
@@ -1060,6 +1341,11 @@ int main() {
   test_packs();
   test_pack_update();
   test_packfiles();
+  test_servers();
+  test_portable();
+  test_secrets();
+  test_discord();
+  test_appimage_update();
   std::cout << (checks - failures) << "/" << checks << " checks passed\n";
   return failures ? 1 : 0;
 }

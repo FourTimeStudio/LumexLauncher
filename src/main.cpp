@@ -18,6 +18,7 @@
 #include "image.hpp"
 #include "settings.hpp"
 #include "ui.hpp"
+#include "updater.hpp"
 #include "util.hpp"
 
 #ifdef _WIN32
@@ -127,6 +128,7 @@ static ImFont* load_mono(float sizePx) {
 
 int main(int argc, char** argv) {
   fs::path root = default_data_root();
+  if (fs::path p = portable_root(appimage_path().empty() ? self_exe().parent_path() : appimage_path().parent_path()); !p.empty()) root = p;   // portable.txt next to the exe
   for (int i = 1; i + 1 < argc; i++)
     if (!strcmp(argv[i], "--root")) root = argv[i + 1];
   init_paths(root);

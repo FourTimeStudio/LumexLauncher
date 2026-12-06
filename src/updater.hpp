@@ -25,6 +25,7 @@ bool parse_version(const std::string& s, std::vector<int>& out, bool* pre = null
 int compare_versions(const std::string& a, const std::string& b);   // <0, 0, >0
 
 // Package name expected in the release for this OS ("lumex-windows-x64.zip", "lumex-linux-x86_64.tar.gz", ...).
+// When running as an AppImage: "Lumex-Launcher-x86_64.AppImage" (or aarch64).
 std::string update_asset_name();
 // Pure: reads the GitHub "latest release" JSON. Returns false if it is malformed.
 bool parse_release(const json& rel, const std::string& current, UpdateInfo& out);
@@ -42,6 +43,12 @@ bool stage_update(const fs::path& archive, const std::string& exeName, fs::path&
 // (works for a running .exe on Windows too). On failure everything touched is put back.
 bool apply_update(const fs::path& stagedRoot, const fs::path& installDir, std::string* err);
 void cleanup_old_files(const fs::path& installDir);   // removes "*.old" left by an earlier update
+
+// Linux AppImage: the path of the .AppImage file we run from ($APPIMAGE), or empty. The program itself lives inside a
+// read-only mount, so an update replaces this one file instead of the install folder.
+fs::path appimage_path();
+// Replaces `appimage` with the downloaded `newFile` (old one kept as "<name>.old" until the next start; rolled back on error).
+bool apply_appimage_update(const fs::path& newFile, const fs::path& appimage, std::string* err);
 
 fs::path self_exe();
 bool dir_writable(const fs::path& dir);

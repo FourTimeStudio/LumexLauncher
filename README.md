@@ -44,8 +44,8 @@ You need a C++17 compiler, CMake 3.16 or newer, libcurl, zlib, GLFW 3.3+ and Ope
 sudo apt install build-essential cmake libcurl4-openssl-dev zlib1g-dev libglfw3-dev libwebp-dev
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/ftlauncher              # the launcher
-./build/ftl-cli                 # command-line tool: create, launch, search, ...
+./build/lumlauncher              # the launcher
+./build/lum-cli                 # command-line tool: create, launch, search, ...
 ctest --test-dir build          # offline unit tests (opt-in, see below)
 ```
 

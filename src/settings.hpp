@@ -39,6 +39,9 @@ struct GlobalSettings {
   // UI
   float uiScale = 1.0f;
   std::string theme = "dark";   // dark | light
+  bool discordPresence = true;    // show "Playing Minecraft" in Discord (only if a Discord application id is configured)
+  bool discordShowInstance = true;   // include the instance name and version in that status
+  std::string discordClientId;    // overrides the id baked into the build
   bool checkUpdates = true;       // look for a new launcher release on start
   std::string skippedUpdate;      // version the user chose to ignore
   bool autoInstallDeps = true;  // install required dependencies without asking

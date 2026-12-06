@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Lumex Launcher
+Comment=Minecraft launcher without the bloat
+Exec=lumlauncher
+Icon=lumex-launcher
+Terminal=false
+Categories=Game;
+Keywords=minecraft;launcher;mods;modpacks;

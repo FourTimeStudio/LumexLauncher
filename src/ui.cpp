@@ -29,6 +29,8 @@
 #include "modpack.hpp"
 #include "packs.hpp"
 #include "packfiles.hpp"
+#include "servers.hpp"
+#include "discord.hpp"
 #include "mods.hpp"
 #include "mojang.hpp"
 #include "process.hpp"
@@ -44,9 +46,18 @@ namespace ftl::ui {
 namespace {
 
 enum class Page { Instances, Instance, Accounts, Skin, Console, Settings };
-enum class InstTab { Mods, Browse, Packs, Worlds, Screenshots, Settings, Info };
+enum class InstTab { Mods, Browse, Packs, Servers, Worlds, Screenshots, Settings, Info };
 
 GLFWwindow* g_window = nullptr;
+std::string discord_client_id() {
+  if (!global_settings().discordClientId.empty()) return global_settings().discordClientId;
+#ifdef LUMEX_DISCORD_ID
+  return LUMEX_DISCORD_ID;
+#else
+  return "";
+#endif
+}
+
 ImFont* g_mono = nullptr;
 Page g_page = Page::Instances;
 InstTab g_instTab = InstTab::Mods;
@@ -213,7 +224,7 @@ void start_session(const std::string& instId, const std::string& title, const st
   if (plan->minimize && ok && g_window) glfwIconifyWindow(g_window);
 }
 
-void launch_instance(const std::string& instId) {
+void launch_instance(const std::string& instId, const std::string& joinServer = "") {
   Instance* inst = instances().find(instId);
   if (!inst) return;
   Account* a = resolve_account(*inst);
@@ -221,6 +232,7 @@ void launch_instance(const std::string& instId) {
   if (instance_running(instId)) { toast(tr("This instance is already running.")); return; }
   auto acc = std::make_shared<Account>(*a);
   auto copy = std::make_shared<Instance>(*inst);
+  if (!joinServer.empty()) copy->settings.joinServer = joinServer;   // one-off: the saved setting is not touched
   auto plan = std::make_shared<LaunchPlan>();
   GlobalSettings g = global_settings();
   ui_job("Launch " + inst->name,
@@ -706,14 +718,20 @@ void install_launcher_update() {
   start_job("Updating Lumex Launcher", [info](Job& j) {
     std::string err;
     fs::path exe = self_exe();
+    fs::path appimage = appimage_path();
     if (exe.empty()) throw std::runtime_error("cannot find the launcher executable");
     j.prog.set_msg("Downloading " + info.version);
     fs::path pkg, root;
     if (!download_update(info, pkg, &j.prog, &err)) throw std::runtime_error(err);
-    j.prog.set_msg("Unpacking");
-    if (!stage_update(pkg, exe.filename().string(), root, &err)) throw std::runtime_error(err);
-    j.prog.set_msg("Replacing files");
-    if (!apply_update(root, exe.parent_path(), &err)) throw std::runtime_error(err);
+    if (!appimage.empty()) {
+      j.prog.set_msg("Replacing the AppImage");
+      if (!apply_appimage_update(pkg, appimage, &err)) throw std::runtime_error(err);
+    } else {
+      j.prog.set_msg("Unpacking");
+      if (!stage_update(pkg, exe.filename().string(), root, &err)) throw std::runtime_error(err);
+      j.prog.set_msg("Replacing files");
+      if (!apply_update(root, exe.parent_path(), &err)) throw std::runtime_error(err);
+    }
     std::error_code ec; fs::remove_all(pkg.parent_path(), ec);
   }, [](Job& j) {
     g_upd.installing = false;
@@ -2716,6 +2734,123 @@ void draw_packs_tab(Instance& inst) {
   }
 }
 
+// ---------- servers ----------
+struct ServerStatusShared {
+  std::mutex m;
+  std::map<std::string, ServerStatus> status;   // by address
+  std::set<std::string> pending;
+};
+struct ServersTab {
+  std::string forId;
+  std::vector<ServerEntry> list;
+  bool dirty = true;
+  double lastPing = -1000;
+  std::string addName, addIp, delIp;
+  bool wantDelete = false;
+  std::shared_ptr<ServerStatusShared> sh = std::make_shared<ServerStatusShared>();
+} g_srv;
+
+void ping_all_servers() {
+  g_srv.lastPing = ImGui::GetTime();
+  for (auto& s : g_srv.list) {
+    ServerAddress a = parse_server_address(s.ip);
+    if (!a.valid()) continue;
+    auto sh = g_srv.sh;
+    {
+      std::lock_guard<std::mutex> l(sh->m);
+      if (sh->pending.count(s.ip)) continue;
+      sh->pending.insert(s.ip);
+    }
+    std::string ip = s.ip;
+    std::thread([sh, ip, a] {
+      ServerStatus st = ping_server(a.host, a.port);
+      std::lock_guard<std::mutex> l(sh->m);
+      sh->status[ip] = st;
+      sh->pending.erase(ip);
+    }).detach();
+  }
+}
+
+void draw_servers_tab(Instance& inst) {
+  if (g_srv.forId != inst.id) { g_srv.forId = inst.id; g_srv.dirty = true; g_srv.sh = std::make_shared<ServerStatusShared>(); }
+  if (g_srv.dirty) { g_srv.list = read_servers(inst); g_srv.dirty = false; ping_all_servers(); }
+  if (fit_button(tr("Refresh"))) ping_all_servers();
+  ImGui::SameLine();
+  ImGui::TextDisabled(tr("%zu servers"), g_srv.list.size());
+  ImGui::SameLine();
+  ImGui::TextDisabled("%s", tr("Play joins the server right after the game starts."));
+  ImGui::Spacing();
+  ImGui::SetNextItemWidth(180);
+  ImGui::InputTextWithHint("##srvname", tr("Name"), &g_srv.addName);
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(260);
+  ImGui::InputTextWithHint("##srvip", "mc.example.com:25565", &g_srv.addIp);
+  ImGui::SameLine();
+  bool okAdd = parse_server_address(trim(g_srv.addIp)).valid();
+  if (!okAdd) ImGui::BeginDisabled();
+  if (accent_button(tr("Add server"))) {
+    ServerEntry e;
+    e.ip = trim(g_srv.addIp);
+    e.name = trim(g_srv.addName).empty() ? e.ip : trim(g_srv.addName);
+    auto list = g_srv.list;
+    list.push_back(e);
+    if (instance_running(inst.id)) toast(tr("Close the game first: it rewrites the server list when it exits."));
+    else if (write_servers(inst, list)) { g_srv.addName.clear(); g_srv.addIp.clear(); g_srv.dirty = true; }
+    else toast(tr("Could not save the server list."));
+  }
+  if (!okAdd) ImGui::EndDisabled();
+  ImGui::Spacing();
+  if (g_srv.list.empty()) ImGui::TextDisabled("%s", tr("No servers yet. Add one above; the game will show it in Multiplayer too."));
+  if (!g_srv.list.empty() && ImGui::BeginTable("servers", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) {
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn(tr("Server"), ImGuiTableColumnFlags_WidthStretch, 4);
+    ImGui::TableSetupColumn(tr("Players"), ImGuiTableColumnFlags_WidthFixed, 80);
+    ImGui::TableSetupColumn(tr("Ping"), ImGuiTableColumnFlags_WidthFixed, 70);
+    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 186);
+    ImGui::TableHeadersRow();
+    for (size_t i = 0; i < g_srv.list.size(); i++) {
+      auto& s = g_srv.list[i];
+      ServerStatus st; bool pend = false, have = false;
+      {
+        std::lock_guard<std::mutex> l(g_srv.sh->m);
+        auto it = g_srv.sh->status.find(s.ip);
+        if (it != g_srv.sh->status.end()) { st = it->second; have = true; }
+        pend = g_srv.sh->pending.count(s.ip) > 0;
+      }
+      ImGui::PushID((int)i);
+      ImGui::TableNextRow(0, 48.f);
+      ImGui::TableNextColumn();
+      ImGui::TextUnformatted(ellipsize(s.name, ImGui::GetContentRegionAvail().x).c_str());
+      std::string sub = have && st.ok ? (st.motd.empty() ? s.ip : st.motd) : s.ip;
+      ImGui::TextDisabled("%s", ellipsize(sub, ImGui::GetContentRegionAvail().x).c_str());
+      ImGui::TableNextColumn(); ImGui::AlignTextToFramePadding();
+      if (have && st.ok) ImGui::Text("%d / %d", st.online, st.max);
+      else if (pend) ImGui::TextDisabled("...");
+      ImGui::TableNextColumn(); ImGui::AlignTextToFramePadding();
+      if (have && st.ok) { if (st.latencyMs >= 0) ImGui::Text("%d ms", st.latencyMs); }
+      else if (have) ImGui::TextDisabled("%s", tr("offline"));
+      ImGui::TableNextColumn();
+      bool invalid = !parse_server_address(s.ip).valid();
+      if (invalid) ImGui::BeginDisabled();
+      if (accent_button(tr("Play"), ImVec2(80, 0))) launch_instance(inst.id, s.ip);
+      if (invalid) ImGui::EndDisabled();
+      ImGui::SameLine();
+      if (danger_button(tr("Remove"), ImVec2(80, 0))) { g_srv.delIp = s.ip; g_srv.wantDelete = true; }
+      ImGui::PopID();
+    }
+    ImGui::EndTable();
+  }
+  if (g_srv.wantDelete) {
+    g_srv.wantDelete = false;
+    if (instance_running(inst.id)) toast(tr("Close the game first: it rewrites the server list when it exits."));
+    else {
+      auto list = g_srv.list;
+      for (size_t i = 0; i < list.size(); i++) if (list[i].ip == g_srv.delIp) { list.erase(list.begin() + (long)i); break; }
+      if (write_servers(inst, list)) g_srv.dirty = true; else toast(tr("Could not save the server list."));
+    }
+  }
+}
+
 // ---------- updating an installed modpack ----------
 struct PackUpdState {
   std::string forId;
@@ -2963,6 +3098,7 @@ void draw_instance_page() {
   if (nav_item(tr("Mods"), g_instTab == InstTab::Mods)) g_instTab = InstTab::Mods;
   if (nav_item(tr("Download mods"), g_instTab == InstTab::Browse)) g_instTab = InstTab::Browse;
   if (nav_item(tr("Packs & shaders"), g_instTab == InstTab::Packs)) g_instTab = InstTab::Packs;
+  if (nav_item(tr("Servers"), g_instTab == InstTab::Servers)) g_instTab = InstTab::Servers;
   if (nav_item(tr("Worlds"), g_instTab == InstTab::Worlds)) g_instTab = InstTab::Worlds;
   if (nav_item(tr("Screenshots"), g_instTab == InstTab::Screenshots)) g_instTab = InstTab::Screenshots;
   if (nav_item(tr("Settings"), g_instTab == InstTab::Settings)) g_instTab = InstTab::Settings;
@@ -2978,6 +3114,7 @@ void draw_instance_page() {
     case InstTab::Mods: draw_installed_mods(*inst); break;
     case InstTab::Browse: draw_browse(*inst); break;
     case InstTab::Packs: draw_packs_tab(*inst); break;
+    case InstTab::Servers: draw_servers_tab(*inst); break;
     case InstTab::Worlds: draw_worlds(*inst); break;
     case InstTab::Screenshots: draw_screenshots(*inst); break;
     case InstTab::Settings: draw_instance_settings(*inst); break;
@@ -3888,13 +4025,25 @@ void draw_settings_page() {
       if (fit_button(tr("Check now"))) check_launcher_update(true);
       if (g_upd.checking) ImGui::EndDisabled();
       if (g_upd.info.available) { ImGui::SameLine(); if (fit_button(tr("Update available"))) g_upd.wantOpen = true; }
+      section(tr("Discord"));
+      if (discord_client_id().empty()) {
+        ImGui::PushTextWrapPos();
+        ImGui::TextDisabled("%s", tr("Discord status is not available in this build (no Discord application id)."));
+        ImGui::PopTextWrapPos();
+      } else {
+        ch |= ImGui::Checkbox(tr("Show what I am playing in Discord"), &g.discordPresence);
+        if (!g.discordPresence) ImGui::BeginDisabled();
+        ch |= ImGui::Checkbox(tr("Include the instance name and version"), &g.discordShowInstance);
+        if (!g.discordPresence) ImGui::EndDisabled();
+        help(tr("Needs the Discord app running on this computer. Off: nothing is sent, not even \"In the launcher\"."));
+      }
       section(tr("Data"));
       ImGui::Text(tr("Data folder: %s"), paths().root.string().c_str());
       ImGui::SameLine();
       if (ImGui::SmallButton(tr("Open"))) open_folder(paths().root);
       ImGui::Spacing();
       ImGui::PushTextWrapPos();
-      ImGui::TextDisabled("%s", tr("Accounts (including Microsoft refresh tokens) are stored in accounts.json in the data folder, readable only by you."));
+      ImGui::TextDisabled("%s", tr("Account tokens are stored encrypted in accounts.json in the data folder."));
       ImGui::PopTextWrapPos();
       break;
     }
@@ -4032,7 +4181,10 @@ void init(GLFWwindow* w) {
   ensure_manifest();
   {
     fs::path exe = self_exe();
-    if (!exe.empty()) { cleanup_old_files(exe.parent_path()); g_upd.canInstall = dir_writable(exe.parent_path()); }
+    if (fs::path ai = appimage_path(); !ai.empty()) {
+      std::error_code ec; fs::remove(fs::path(ai.string() + ".old"), ec);
+      g_upd.canInstall = dir_writable(ai.parent_path());
+    } else if (!exe.empty()) { cleanup_old_files(exe.parent_path()); g_upd.canInstall = dir_writable(exe.parent_path()); }
   }
   if (global_settings().checkUpdates) check_launcher_update(false);
   auto& g = global_settings();
@@ -4052,8 +4204,41 @@ int redraw_fps() {
 
 bool wants_redraw() { return redraw_fps() > 0; }
 
+// ---------- Discord Rich Presence ----------
+void update_discord_presence() {
+  static std::string startedId;
+  static const int64_t appStart = now_s();
+  const auto& g = global_settings();
+  std::string id = discord_client_id();
+  const bool want = g.discordPresence && !id.empty();
+  if (want && startedId != id) { discord().start(id); startedId = id; }
+  else if (!want && !startedId.empty()) { discord().set(DiscordActivity()); discord().stop(); startedId.clear(); return; }
+  if (startedId.empty()) return;
+  DiscordActivity a;
+  a.active = true;
+  a.largeImage = "logo";
+  a.largeText = "Lumex Launcher";
+  std::shared_ptr<Session> run;
+  for (auto& s : g_sessions) if (!s->st->exited) run = s;   // the newest running game
+  if (run) {
+    a.startTime = run->started;
+    Instance* inst = instances().find(run->instId);
+    if (g.discordShowInstance && inst) {
+      a.details = "Playing " + inst->name;
+      a.state = "Minecraft " + inst->mcVersion + (inst->loader == Loader::Vanilla ? "" : std::string(" - ") + loader_label(inst->loader));
+    } else {
+      a.details = "Playing Minecraft";
+    }
+  } else {
+    a.details = "In the launcher";
+    a.startTime = appStart;
+  }
+  discord().set(a);
+}
+
 void frame() {
   account_time_update();
+  update_discord_presence();
   pump_icons();
   g_animLive = false;
   {

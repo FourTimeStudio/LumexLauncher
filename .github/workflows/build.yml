@@ -50,10 +50,14 @@ jobs:
         if: runner.os != 'Windows'
         env:
           CF_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+          DC_ID: ${{ vars.DISCORD_CLIENT_ID }}
         run: |
           EXTRA_ARGS=()
           if [ -n "$CF_KEY" ]; then
             EXTRA_ARGS+=(-DLUMEX_CURSEFORGE_KEY="$CF_KEY")
+          fi
+          if [ -n "$DC_ID" ]; then
+            EXTRA_ARGS+=(-DLUMEX_DISCORD_CLIENT_ID="$DC_ID")
           fi
           if [ "$RUNNER_OS" = "macOS" ]; then
             EXTRA_ARGS+=(
@@ -67,12 +71,16 @@ jobs:
         if: runner.os == 'Windows'
         env:
           CF_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+          DC_ID: ${{ vars.DISCORD_CLIENT_ID }}
         run: |
           $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { Split-Path (Get-Command vcpkg).Source }
           $toolchain = Join-Path $vcpkgRoot "scripts\buildsystems\vcpkg.cmake"
           $extra = @()
           if (-not [string]::IsNullOrEmpty($env:CF_KEY)) {
             $extra += "-DLUMEX_CURSEFORGE_KEY=$env:CF_KEY"
+          }
+          if (-not [string]::IsNullOrEmpty($env:DC_ID)) {
+            $extra += "-DLUMEX_DISCORD_CLIENT_ID=$env:DC_ID"
           }
           cmake -S . -B build -A x64 -DCMAKE_TOOLCHAIN_FILE="$toolchain" @extra
 
@@ -140,8 +148,53 @@ jobs:
             build/Release/lang
             build/Release/assets
 
+  # Linux AppImage: one file that runs on most distributions. Built on an older Ubuntu so the glibc requirement stays low.
+  appimage:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config libcurl4-openssl-dev zlib1g-dev libglfw3-dev libgl1-mesa-dev libwebp-dev file
+
+      - name: Build
+        env:
+          CF_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+          DC_ID: ${{ vars.DISCORD_CLIENT_ID }}
+        run: |
+          EXTRA_ARGS=()
+          if [ -n "$CF_KEY" ]; then EXTRA_ARGS+=(-DLUMEX_CURSEFORGE_KEY="$CF_KEY"); fi
+          if [ -n "$DC_ID" ]; then EXTRA_ARGS+=(-DLUMEX_DISCORD_CLIENT_ID="$DC_ID"); fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr "${EXTRA_ARGS[@]}"
+          cmake --build build -j
+
+      - name: Assemble AppDir and package
+        run: |
+          mkdir -p AppDir/usr/bin
+          cp build/lumlauncher build/lum-cli AppDir/usr/bin/
+          cp -r lang AppDir/usr/bin/lang
+          [ -d assets ] && cp -r assets AppDir/usr/bin/assets || true
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20240109-1/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 ./linuxdeploy-x86_64.AppImage --appdir AppDir \
+            --executable AppDir/usr/bin/lumlauncher \
+            --desktop-file linux/lumex-launcher.desktop \
+            --icon-file linux/lumex-launcher.png \
+            --output appimage
+          mv Lumex_Launcher*.AppImage Lumex-Launcher-x86_64.AppImage
+          chmod +x Lumex-Launcher-x86_64.AppImage
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumex-appimage
+          path: Lumex-Launcher-x86_64.AppImage
+
   release:
-    needs: build
+    needs: [build, appimage]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -178,6 +231,11 @@ jobs:
 
           if [ -d "artifacts/lumex-macos" ]; then
             tar -czf release_assets/lumex-macos.tar.gz -C artifacts/lumex-macos .
+          fi
+
+          if [ -f "artifacts/lumex-appimage/Lumex-Launcher-x86_64.AppImage" ]; then
+            cp artifacts/lumex-appimage/Lumex-Launcher-x86_64.AppImage release_assets/
+            chmod +x release_assets/Lumex-Launcher-x86_64.AppImage
           fi
 
           if [ -d "artifacts/lumex-windows" ]; then

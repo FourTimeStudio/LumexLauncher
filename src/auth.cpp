@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 FourTimeStudio
 #include "auth.hpp"
+#include "secrets.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -16,7 +17,7 @@ static int64_t now_s() {
 json Account::to_json() const {
   json j;
   j["id"] = id; j["type"] = type; j["name"] = name; j["uuid"] = uuid;
-  j["accessToken"] = accessToken; j["refreshToken"] = refreshToken; j["expiresAt"] = expiresAt;
+  j["accessToken"] = secret_protect(accessToken); j["refreshToken"] = secret_protect(refreshToken); j["expiresAt"] = expiresAt;
   j["skinUrl"] = skinUrl; j["skinModel"] = skinModel;
   return j;
 }
@@ -26,8 +27,9 @@ Account Account::from_json(const json& j) {
   a.type = j.value("type", "offline");
   a.name = j.value("name", "Player");
   a.uuid = j.value("uuid", "");
-  a.accessToken = j.value("accessToken", "");
-  a.refreshToken = j.value("refreshToken", "");
+  // Tokens are stored encrypted; a value that cannot be decrypted (other PC / user) just means "sign in again".
+  if (!secret_unprotect(j.value("accessToken", ""), a.accessToken)) a.accessToken.clear();
+  if (!secret_unprotect(j.value("refreshToken", ""), a.refreshToken)) a.refreshToken.clear();
   a.expiresAt = j.value("expiresAt", (int64_t)0);
   a.skinUrl = j.value("skinUrl", "");
   a.skinModel = j.value("skinModel", "classic");
@@ -37,7 +39,13 @@ Account Account::from_json(const json& j) {
 void AccountStore::load() {
   list_.clear();
   json j = load_json(paths().accounts(), json::object());
-  for (auto& a : j.value("accounts", json::array())) list_.push_back(Account::from_json(a));
+  bool migrate = false;
+  for (auto& a : j.value("accounts", json::array())) {
+    list_.push_back(Account::from_json(a));
+    for (const char* k : {"accessToken", "refreshToken"})
+      if (a.contains(k) && a[k].is_string() && !a[k].get<std::string>().empty() && !secret_is_protected(a[k].get<std::string>())) migrate = true;
+  }
+  if (migrate) save();   // an older version wrote plain tokens: encrypt them now
 }
 void AccountStore::save() const {
   json j;
