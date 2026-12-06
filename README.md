@@ -27,12 +27,7 @@
 - **Crash notice and launch hooks**: wrapper command (for example `gamemoderun`), pre-launch and post-exit commands, environment variables.
 - **Self-update**: checks GitHub Releases on start, shows the release notes and updates itself in place after one click (can be turned off in Settings).
 - **Looks**: dark and light themes, smooth animations that can be switched off, UI scale.
-<<<<<<< HEAD
 - **Languages**: English and other languages I will add it in the future
-=======
-- **Languages**: English and Russian built in; translations are plain JSON files in `lang/` (see TRANSLATING.md).
->>>>>>> 90b3d5b (Auto-update, CurseForge pack import, Ely.by login, crash analyzer and other features :))
-- **Small and quick**: one native executable, software-rendered skin viewer, starts instantly.
 
 Status: tested on Windows and Linux. macOS should build but has not been tested. The project is young, so expect rough edges and please report them.
 
@@ -72,21 +67,6 @@ Your data (instances, accounts, settings) lives in `~/.local/share/LumexLauncher
 - **Microsoft sign-in**: works out of the box with the Lumex application ID. If you fork the project, register your own app in the Azure portal (personal accounts, public client flow allowed), request Minecraft API access at <https://aka.ms/AppRegInfo>, and put its ID in *Settings, Services*.
 - **CurseForge**: the CurseForge API needs a free key from <https://console.curseforge.com>. Paste it in *Settings, Services*. Modrinth needs no key.
 
-<<<<<<< HEAD
-=======
-## Known limitations
-
-- Offline accounts show Ely.by skins only in the launcher's viewer; for the skin to appear in the game, add an Ely.by account (Accounts page).
-
-The full to-do list is tracked in the issues once the repository is public. Good first areas: more languages, Linux packaging.
-
-## Releases and updates
-
-The launcher looks at the latest [GitHub release](../../releases) when it starts. If it is newer than the running version and has a package for your system, a dialog offers *Update and restart*: the package is downloaded, checked against the SHA-256 digest GitHub publishes, and its files replace the old ones (the running executable is renamed to `.old` and removed on the next start). If the folder is not writable, the dialog only links to the release page.
-
-For maintainers: bump `kAppVersion` in `src/util.hpp` and `VERSION` in `CMakeLists.txt`, then push a tag such as `v0.2.0`. The workflow refuses to publish when the tag and `kAppVersion` differ, and attaches `lumex-windows-x64.zip`, `lumex-linux-x86_64.tar.gz` and `lumex-macos.tar.gz`. These exact names are what the updater looks for. Pre-releases and drafts are never offered.
-
->>>>>>> 90b3d5b (Auto-update, CurseForge pack import, Ely.by login, crash analyzer and other features :))
 ## Contributing
 
 Pull requests are welcome. Please keep changes focused, run `ctest` (configure with `-DLUMEX_BUILD_TESTS=ON`) before sending, and keep the interface text translatable: wrap visible strings in `tr("...")` and run `python3 tools/extract_strings.py` to refresh `lang/en.json`. Translations are plain JSON, see [TRANSLATING.md](TRANSLATING.md).

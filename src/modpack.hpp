@@ -2,6 +2,7 @@
 // Copyright (C) 2026 FourTimeStudio
 // Modrinth modpacks (.mrpack): import into a new instance, export an instance.
 #pragma once
+#include <map>
 #include "http.hpp"
 #include "instance.hpp"
 
@@ -44,5 +45,28 @@ bool import_mrpack(const fs::path& pack, Progress* p, Instance& out, std::string
 bool export_mrpack(const Instance& inst, const fs::path& out, Progress* p, std::string* err);
 // Builds the modrinth.index.json for an instance (tested).
 json build_mrpack_index(const Instance& inst);
+
+// ---- what a modpack put into an instance (for updating it later) ----
+// Stored as <instance>/pack.json. `files` maps a path relative to the game folder to the sha1 the pack delivered
+// (empty for files in mods/, resourcepacks/ and shaderpacks/, which an update always replaces).
+struct PackState {
+  std::string source;          // "modrinth" | "curseforge" | "" (imported from a file: no update source)
+  std::string projectId, versionName, versionNumber, date;
+  std::map<std::string, std::string> files;
+  bool updatable() const { return !source.empty() && !projectId.empty(); }
+};
+bool load_pack_state(const Instance& inst, PackState& out);
+bool save_pack_state(const Instance& inst, const PackState& st);
+bool pack_state_to_json_roundtrip_ok(const PackState& st);   // test helper
+json pack_state_to_json(const PackState& st);
+PackState pack_state_from_json(const json& j);
+
+// Pure planning (tested; reads the game folder to detect user edits). Paths are relative to the game folder.
+struct PackUpdatePlan {
+  std::vector<std::string> remove;   // old pack files the new version no longer has
+  std::vector<std::string> write;    // new / changed files to copy in (destination may get ".disabled", see apply)
+  std::vector<std::string> keep;     // pack files the user changed: left alone
+};
+PackUpdatePlan plan_pack_update(const PackState& oldSt, const PackState& newSt, const fs::path& gameDir);
 
 }  // namespace ftl

@@ -27,6 +27,8 @@
 #include "launch.hpp"
 #include "loaders.hpp"
 #include "modpack.hpp"
+#include "packs.hpp"
+#include "packfiles.hpp"
 #include "mods.hpp"
 #include "mojang.hpp"
 #include "process.hpp"
@@ -42,7 +44,7 @@ namespace ftl::ui {
 namespace {
 
 enum class Page { Instances, Instance, Accounts, Skin, Console, Settings };
-enum class InstTab { Mods, Browse, Worlds, Screenshots, Settings, Info };
+enum class InstTab { Mods, Browse, Packs, Worlds, Screenshots, Settings, Info };
 
 GLFWwindow* g_window = nullptr;
 ImFont* g_mono = nullptr;
@@ -942,6 +944,10 @@ void draw_tool_icon(int id, ImVec2 c, float s, ImU32 color) {
         dl->AddLine(ImVec2(c.x + std::cos(a) * 0.75f * s, c.y + std::sin(a) * 0.75f * s), ImVec2(c.x + std::cos(a) * 1.0f * s, c.y + std::sin(a) * 1.0f * s), color, t);
       }
       break;
+    case 16:  // magnifier
+      dl->AddCircle(ImVec2(c.x - 0.15f * s, c.y - 0.15f * s), 0.65f * s, color, 24, t);
+      dl->AddLine(ImVec2(c.x + 0.32f * s, c.y + 0.32f * s), ImVec2(c.x + 0.95f * s, c.y + 0.95f * s), color, t * 1.3f);
+      break;
     case 15:  // moon (crescent cut with the toolbar colour)
       dl->AddCircleFilled(c, 0.85f * s, color, 28);
       dl->AddCircleFilled(ImVec2(c.x + 0.42f * s, c.y - 0.32f * s), 0.72f * s, col32(pal::side), 28);
@@ -1146,6 +1152,27 @@ void kill_instance(const std::string& id) {
   for (auto& s : g_sessions) if (s->instId == id && s->proc && !s->st->exited) s->proc->kill();
 }
 
+// Modpack discovery dialog (search Modrinth / CurseForge, install straight into a new instance).
+struct PackVersionsShared {
+  std::mutex m;
+  std::vector<PackVersion> versions;
+  std::string err;
+  bool loading = true;
+};
+struct PackBrowseState {
+  bool open = false, wantOpen = false;
+  int source = 0, sort = 1, offset = 0;
+  std::string query, mc;
+  bool searched = false;
+  Async<SearchResult> res;
+  // version picker
+  bool pickWant = false, pickOpen = false, showAll = false;
+  ModHit pick;
+  int sel = 0;
+  std::shared_ptr<PackVersionsShared> sh;
+} g_packs;
+void draw_pack_browser();
+
 struct ImportState {
   bool open = false;
   std::string path;
@@ -1185,6 +1212,8 @@ void draw_toolbar() {
   if (toolbar_button(tr("Add"), 0, Page::Instances, false, false, 70)) { g_page = Page::Instances; g_new.open = true; }
   ImGui::SameLine(0, 0);
   if (toolbar_button(tr("Import"), 12, Page::Instances, false, false, 70)) { g_page = Page::Instances; g_import.open = true; }
+  ImGui::SameLine(0, 0);
+  if (toolbar_button(tr("Modpacks"), 16, Page::Instances, false, false, 86)) { g_page = Page::Instances; g_packs.open = true; }
   ImGui::SameLine(0, 0);
   if (toolbar_button(tr("Folders"), 1, Page::Instances, false, false, 74)) open_folder(paths().instances());
   ImGui::SameLine(0, 0);
@@ -1264,6 +1293,10 @@ void instance_context_menu(Instance& i) {
   if (ImGui::MenuItem(tr("Change icon..."))) { g_editId = i.id; g_wantIcon = true; }
   if (ImGui::MenuItem(tr("Instance folder"))) open_folder(i.dir());
   if (ImGui::MenuItem(tr("Copy instance"))) { std::string id = instances().duplicate(i.id); if (!id.empty()) g_selInst = id; }
+  if (ImGui::MenuItem(tr("Copy shortcut command"))) {
+    ImGui::SetClipboardText(("\"" + self_exe().u8string() + "\" --launch " + i.id).c_str());
+    toast(tr("Copied. Use it as the target of a desktop shortcut to start this instance without the launcher window."));
+  }
   ImGui::Separator();
   if (ImGui::MenuItem(tr("Delete..."))) { g_deleteId = i.id; g_wantDelete = true; }
 }
@@ -1442,6 +1475,7 @@ void draw_import_popup() {
 
 void draw_instance_popups() {
   draw_import_popup();
+  draw_pack_browser();
   if (g_wantDelete) { ImGui::OpenPopup(tr("Delete instance?")); g_wantDelete = false; }
   if (ImGui::BeginPopupModal(tr("Delete instance?"), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
     Instance* d = instances().find(g_deleteId);
@@ -2095,6 +2129,270 @@ void draw_browse(Instance& inst) {
 }
 
 
+// ---------- modpack discovery ----------
+constexpr int kPackPage = 12;
+
+void run_pack_search() {
+  {
+    std::lock_guard<std::mutex> l(g_packs.res.m);
+    g_packs.res.loading = true;
+    g_packs.res.err.clear();
+  }
+  g_packs.searched = true;
+  int source = g_packs.source, sort = g_packs.sort, offset = g_packs.offset;
+  std::string q = g_packs.query, mc = trim(g_packs.mc), key = global_settings().curseforgeKey;
+  start_job("Search modpacks", [=](Job&) {
+    SearchResult r;
+    std::string err;
+    try {
+      ModSort ms = sort == 0 ? ModSort::Relevance : sort == 1 ? ModSort::Downloads : sort == 2 ? ModSort::Updated : ModSort::Newest;
+      r = search_modpacks(source == 0 ? ModSource::Modrinth : ModSource::CurseForge, q, mc, offset, kPackPage, ms, key);
+    } catch (const std::exception& e) { err = e.what(); }
+    std::lock_guard<std::mutex> l(g_packs.res.m);
+    g_packs.res.value = r;
+    g_packs.res.err = err;
+    g_packs.res.loading = false;
+  });
+}
+
+void start_pack_install(const PackVersion& v, const std::string& title) {
+  auto result = std::make_shared<Instance>();
+  std::string key = global_settings().curseforgeKey;
+  PackVersion pv = v;
+  ui_job("Install modpack " + title, [pv, key, result](Job& j) {
+    std::string err;
+    if (!install_pack(pv, key, &j.prog, *result, &err)) throw std::runtime_error(err);
+  }, [result](Job&) {
+    instances().adopt(*result);
+    g_selInst = result->id;
+    toast(trs("Installed modpack \"%s\".", result->name));
+  });
+}
+
+// "Install" without choosing: newest release that matches the optional Minecraft filter.
+void quick_install_pack(const ModHit& h) {
+  ModSource src = h.source;
+  std::string id = h.id, title = h.title, key = global_settings().curseforgeKey, mc = trim(g_packs.mc);
+  auto result = std::make_shared<Instance>();
+  ui_job("Install modpack " + title, [=](Job& j) {
+    j.prog.set_msg("Looking up versions");
+    auto vs = list_pack_versions(src, id, mc, key);
+    int k = pick_default_pack_version(vs);
+    if (k < 0) throw std::runtime_error("No downloadable version found" + std::string(mc.empty() ? "." : " for Minecraft " + mc + "."));
+    std::string err;
+    if (!install_pack(vs[k], key, &j.prog, *result, &err)) throw std::runtime_error(err);
+  }, [result](Job&) {
+    instances().adopt(*result);
+    g_selInst = result->id;
+    toast(trs("Installed modpack \"%s\".", result->name));
+  });
+}
+
+void open_pack_versions(const ModHit& h) {
+  g_packs.pick = h;
+  g_packs.pickWant = true;
+  g_packs.sel = 0;
+  g_packs.showAll = false;
+  g_packs.sh = std::make_shared<PackVersionsShared>();
+  auto sh = g_packs.sh;
+  ModSource src = h.source;
+  std::string id = h.id, key = global_settings().curseforgeKey, mc = trim(g_packs.mc);
+  std::thread([=] {
+    std::vector<PackVersion> v; std::string err;
+    try { v = list_pack_versions(src, id, mc, key); } catch (const std::exception& e) { err = e.what(); }
+    std::lock_guard<std::mutex> l(sh->m);
+    sh->versions = v; sh->err = err; sh->loading = false;
+  }).detach();
+}
+
+void draw_pack_versions_dialog() {
+  if (g_packs.pickWant) { ImGui::OpenPopup(tr("Choose modpack version")); g_packs.pickWant = false; g_packs.pickOpen = true; }
+  if (!g_packs.pickOpen || !g_packs.sh) return;
+  ImVec2 vp = ImGui::GetMainViewport()->Size;
+  ImGui::SetNextWindowSize(ImVec2(std::min(680.f, vp.x - 40.f), std::min(480.f, vp.y - 40.f)), ImGuiCond_Always);
+  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 16));
+  bool open = true;
+  bool shown = ImGui::BeginPopupModal(tr("Choose modpack version"), &open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+  ImGui::PopStyleVar();
+  if (!shown) { if (!open) g_packs.pickOpen = false; return; }
+  std::vector<PackVersion> vs; std::string err; bool loading;
+  {
+    std::lock_guard<std::mutex> l(g_packs.sh->m);
+    vs = g_packs.sh->versions; err = g_packs.sh->err; loading = g_packs.sh->loading;
+  }
+  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.2f);
+  ImGui::TextUnformatted(ellipsize(g_packs.pick.title, ImGui::GetContentRegionAvail().x).c_str());
+  ImGui::PopFont();
+  ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(tr("Show beta / alpha")).x - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemInnerSpacing.x);
+  ImGui::Checkbox(tr("Show beta / alpha"), &g_packs.showAll);
+  ImGui::Spacing();
+  std::vector<int> idx;
+  for (int i = 0; i < (int)vs.size(); i++) if (g_packs.showAll || vs[i].type == "release") idx.push_back(i);
+  if (idx.empty() && !vs.empty()) for (int i = 0; i < (int)vs.size(); i++) idx.push_back(i);
+  if (g_packs.sel >= (int)idx.size()) g_packs.sel = 0;
+  const float footerH = 34.f + ImGui::GetStyle().ItemSpacing.y * 2.f + ImGui::GetStyle().WindowPadding.y + 4.f;
+  const float listH = std::max(120.f, ImGui::GetContentRegionAvail().y - footerH);
+  if (idx.empty()) {
+    ImGui::BeginChild("pverempty", ImVec2(0, listH), ImGuiChildFlags_Borders);
+    ImGui::Spacing();
+    if (loading) ImGui::TextDisabled("%s", tr("Loading versions..."));
+    else if (!err.empty()) ImGui::TextWrapped(tr("Could not load versions: %s"), err.c_str());
+    else ImGui::TextDisabled("%s", tr("No downloadable versions."));
+    ImGui::EndChild();
+  } else if (ImGui::BeginTable("pvers", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersOuter, ImVec2(0, listH))) {
+    ImGui::TableSetupColumn(tr("Version"), ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn(tr("Minecraft"), ImGuiTableColumnFlags_WidthFixed, 90);
+    ImGui::TableSetupColumn(tr("Loader"), ImGuiTableColumnFlags_WidthFixed, 80);
+    ImGui::TableSetupColumn(tr("Type"), ImGuiTableColumnFlags_WidthFixed, 66);
+    ImGui::TableSetupColumn(tr("Date"), ImGuiTableColumnFlags_WidthFixed, 86);
+    ImGui::TableHeadersRow();
+    for (int k = 0; k < (int)idx.size(); k++) {
+      auto& v = vs[idx[k]];
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      ImGui::PushID(k);
+      std::string label = (v.name.empty() ? v.number : v.name) + "##row";
+      if (ImGui::Selectable(label.c_str(), g_packs.sel == k, ImGuiSelectableFlags_SpanAllColumns)) g_packs.sel = k;
+      ImGui::PopID();
+      ImGui::TableNextColumn(); ImGui::TextUnformatted(pack_versions_label(v).c_str());
+      ImGui::TableNextColumn(); ImGui::TextUnformatted(v.loaders.empty() ? "" : v.loaders[0].c_str());
+      ImGui::TableNextColumn(); ImGui::TextUnformatted(v.type.c_str());
+      ImGui::TableNextColumn(); ImGui::TextUnformatted(v.date.c_str());
+    }
+    ImGui::EndTable();
+  }
+  ImGui::Spacing();
+  const PackVersion* cur = idx.empty() ? nullptr : &vs[idx[g_packs.sel]];
+  {
+    float bw = 190.f + 100.f + ImGui::GetStyle().ItemSpacing.x;
+    float x = ImGui::GetContentRegionMax().x - bw;
+    if (x > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(x);
+  }
+  if (!cur) ImGui::BeginDisabled();
+  if (accent_button(tr("Install as new instance"), ImVec2(190, 34))) {
+    start_pack_install(*cur, g_packs.pick.title);
+    g_packs.pickOpen = false;
+    ImGui::CloseCurrentPopup();
+  }
+  if (!cur) ImGui::EndDisabled();
+  ImGui::SameLine();
+  if (fit_button(tr("Cancel"), ImVec2(100, 34))) { g_packs.pickOpen = false; ImGui::CloseCurrentPopup(); }
+  if (!open) g_packs.pickOpen = false;
+  ImGui::EndPopup();
+}
+
+void draw_pack_card(const ModHit& h, float w, float hgt) {
+  ImGui::PushID(h.id.c_str());
+  ImGui::PushStyleColor(ImGuiCol_ChildBg, col(pal::panel));
+  ImGui::PushStyleColor(ImGuiCol_Border, col(pal::border));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 12));
+  ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.f);
+  ImGui::BeginChild("pcard", ImVec2(w, hgt), ImGuiChildFlags_Borders);
+  ImGui::PopStyleVar(2);
+  ImGui::PopStyleColor(2);
+  const float innerW = w - 26.f;
+  std::string key = h.iconUrl.empty() ? "none:" + h.id : IconCache::get().request_url(h.iconUrl);
+  ImVec2 ip = ImGui::GetCursorScreenPos();
+  draw_icon_tile(key, ip, 44.f, h.title);
+  ImGui::Indent(54.f);
+  ImGui::TextUnformatted(ellipsize(h.title, innerW - 54.f).c_str());
+  if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", h.title.c_str());
+  ImGui::TextDisabled("%s", ellipsize(h.author, innerW - 54.f).c_str());
+  ImGui::Unindent(54.f);
+  float used = ImGui::GetCursorScreenPos().y - ip.y;
+  if (used < 46.f) ImGui::Dummy(ImVec2(0, 46.f - used));
+  ImGui::TextDisabled("%s", ellipsize(h.summary, innerW).c_str());
+  if (ImGui::IsItemHovered() && !h.summary.empty()) { ImGui::SetNextWindowSize(ImVec2(360, 0)); ImGui::BeginTooltip(); ImGui::PushTextWrapPos(350.f); ImGui::TextUnformatted(h.summary.c_str()); ImGui::PopTextWrapPos(); ImGui::EndTooltip(); }
+  ImGui::TextDisabled("%s", (fmt_count(h.downloads) + " " + tr("downloads")).c_str());
+  if (accent_button(tr("Install"), ImVec2(0, 34))) quick_install_pack(h);
+  ImGui::SameLine(0, 6);
+  if (fit_button(tr("Versions..."), ImVec2(0, 34))) open_pack_versions(h);
+  ImGui::SameLine(0, 6);
+  if (fit_button(tr("Page"), ImVec2(0, 34)) && !h.pageUrl.empty()) open_url(h.pageUrl);
+  ImGui::EndChild();
+  ImGui::PopID();
+}
+
+void draw_pack_browser() {
+  if (g_packs.open) { ImGui::OpenPopup(tr("Find modpacks")); g_packs.open = false; g_packs.wantOpen = true; }
+  if (!g_packs.wantOpen) return;
+  ImVec2 vp = ImGui::GetMainViewport()->Size;
+  ImGui::SetNextWindowSize(ImVec2(std::min(940.f, vp.x - 40.f), std::min(620.f, vp.y - 40.f)), ImGuiCond_Always);
+  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 16));
+  bool open = true;
+  bool shown = ImGui::BeginPopupModal(tr("Find modpacks"), &open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+  ImGui::PopStyleVar();
+  if (!shown) { if (!open) g_packs.wantOpen = false; return; }
+
+  draw_pack_versions_dialog();
+
+  ImGui::SetNextItemWidth(130);
+  const char* sources[] = {"Modrinth", "CurseForge"};
+  if (ImGui::Combo("##psrc", &g_packs.source, sources, 2)) { g_packs.offset = 0; run_pack_search(); }
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(260);
+  bool enter = ImGui::InputTextWithHint("##pq", tr("Search modpacks..."), &g_packs.query, ImGuiInputTextFlags_EnterReturnsTrue);
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(110);
+  ImGui::InputTextWithHint("##pmc", tr("MC version"), &g_packs.mc);
+  if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Optional: only packs for this Minecraft version, for example 1.20.1"));
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(120);
+  const char* sorts[] = {"Relevance", "Downloads", "Updated", "Newest"};
+  bool sortChanged = ImGui::Combo("##psort", &g_packs.sort, sorts, 4);
+  ImGui::SameLine();
+  if (fit_button(tr("Search")) || enter || sortChanged) { g_packs.offset = 0; run_pack_search(); }
+  if (!g_packs.searched) run_pack_search();
+  if (g_packs.source == 1 && global_settings().curseforgeKey.empty())
+    ImGui::TextColored(col(pal::soft), "%s", tr("CurseForge is not configured in this build."));
+
+  SearchResult r; bool loadingNow; std::string errNow;
+  {
+    std::lock_guard<std::mutex> l(g_packs.res.m);
+    r = g_packs.res.value; loadingNow = g_packs.res.loading; errNow = g_packs.res.err;
+  }
+  if (loadingNow) ImGui::TextDisabled("%s", tr("Searching..."));
+  if (!errNow.empty()) { ImGui::PushStyleColor(ImGuiCol_Text, col(pal::accentHi)); ImGui::TextWrapped(tr("%s"), errNow.substr(0, 220).c_str()); ImGui::PopStyleColor(); }
+
+  const float gap = 10.f, minW = 270.f, cardH = 160.f;
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+  ImGui::BeginChild("pack_tiles", ImVec2(0, -(ImGui::GetFrameHeightWithSpacing() + 6.f)));
+  ImGui::PopStyleVar();
+  float avail = ImGui::GetContentRegionAvail().x;
+  int cols = std::max(1, (int)((avail + gap) / (minW + gap)));
+  float cardW = (avail - gap * (cols - 1) - ImGui::GetStyle().ScrollbarSize) / cols;
+  int n = 0;
+  for (auto& h : r.hits) {
+    if (n % cols) ImGui::SameLine(0, gap);
+    draw_pack_card(h, cardW, cardH);
+    n++;
+  }
+  if (r.hits.empty() && !loadingNow && errNow.empty()) ImGui::TextDisabled("%s", tr("No results."));
+  ImGui::EndChild();
+
+  int pages = std::max(1, (r.total + kPackPage - 1) / kPackPage), page = g_packs.offset / kPackPage + 1;
+  if (page <= 1) ImGui::BeginDisabled();
+  bool prev = fit_button(tr("< Prev"));
+  if (page <= 1) ImGui::EndDisabled();
+  if (prev && page > 1) { g_packs.offset -= kPackPage; run_pack_search(); }
+  ImGui::SameLine();
+  ImGui::Text(tr("Page %d / %d  (%d results)"), page, pages, r.total);
+  ImGui::SameLine();
+  if (page >= pages) ImGui::BeginDisabled();
+  bool next = fit_button(tr("Next >"));
+  if (page >= pages) ImGui::EndDisabled();
+  if (next && page < pages) { g_packs.offset += kPackPage; run_pack_search(); }
+  {
+    const char* closeLabel = tr("Close");
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - 100.f);
+    if (fit_button(closeLabel, ImVec2(100, 0))) { g_packs.wantOpen = false; ImGui::CloseCurrentPopup(); }
+  }
+  if (!open) g_packs.wantOpen = false;
+  ImGui::EndPopup();
+}
+
 // ---------- worlds & screenshots ----------
 struct WorldsState {
   std::string forId;
@@ -2330,6 +2628,247 @@ void draw_instance_settings(Instance& inst) {
   if (ch) inst.save();
 }
 
+// ---------- resource packs, shaders, data packs ----------
+struct PacksTab {
+  int kind = 0;   // 0 resource packs, 1 shaders, 2 data packs
+  std::string forId, world;
+  std::vector<PackEntry> entries;
+  std::vector<WorldInfo> worlds;
+  double at = -10;
+  bool dirty = true;
+  std::string delName;
+  bool wantDelete = false;
+} g_pt;
+
+void draw_packs_tab(Instance& inst) {
+  if (g_pt.forId != inst.id) { g_pt = PacksTab(); g_pt.forId = inst.id; }
+  const char* kinds[] = {tr("Resource packs"), tr("Shaders"), tr("Data packs")};
+  for (int k = 0; k < 3; k++) {
+    if (k) ImGui::SameLine(0, 4);
+    if (g_pt.kind == k ? accent_button(kinds[k]) : ghost_button(kinds[k])) { g_pt.kind = k; g_pt.dirty = true; }
+  }
+  PackKind kind = g_pt.kind == 0 ? PackKind::Resource : g_pt.kind == 1 ? PackKind::Shader : PackKind::Data;
+  if (g_pt.kind == 2) {
+    if (g_pt.dirty || ImGui::GetTime() - g_pt.at > 5.0) g_pt.worlds = list_worlds(inst);
+    bool have = false;
+    for (auto& w : g_pt.worlds) if (w.name == g_pt.world) have = true;
+    if (!have) { g_pt.world = g_pt.worlds.empty() ? "" : g_pt.worlds[0].name; g_pt.dirty = true; }
+    ImGui::SameLine(0, 14);
+    ImGui::TextDisabled("%s", tr("World:"));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(220);
+    if (ImGui::BeginCombo("##dpworld", g_pt.world.empty() ? tr("(no worlds)") : g_pt.world.c_str())) {
+      for (auto& w : g_pt.worlds) if (ImGui::Selectable(w.name.c_str(), w.name == g_pt.world)) { g_pt.world = w.name; g_pt.dirty = true; }
+      ImGui::EndCombo();
+    }
+  }
+  if (g_pt.dirty || ImGui::GetTime() - g_pt.at > 3.0) {
+    g_pt.entries = list_pack_entries(inst, kind, g_pt.world);
+    g_pt.at = ImGui::GetTime();
+    g_pt.dirty = false;
+  }
+  fs::path folder = pack_folder(inst, kind, g_pt.world);
+  if (!folder.empty() && fit_button(tr("Open folder"))) { std::error_code ec; fs::create_directories(folder, ec); open_folder(folder); }
+  if (g_pt.kind != 2) {
+    ImGui::SameLine();
+    if (accent_button(tr("Find online..."))) { g_browse.type = g_pt.kind + 1; g_browse.offset = 0; g_browse.searched = false; g_instTab = InstTab::Browse; }
+  }
+  ImGui::SameLine();
+  ImGui::TextDisabled(tr("%zu entries"), g_pt.entries.size());
+  if (g_pt.kind == 1) ImGui::TextDisabled("%s", tr("Shaders need Iris (Fabric/Quilt) or OptiFine; install one from the \"Download mods\" tab."));
+  if (g_pt.kind == 2 && g_pt.world.empty()) ImGui::TextDisabled("%s", tr("This instance has no worlds yet. Data packs are installed per world."));
+  if (g_pt.entries.empty() && !(g_pt.kind == 2 && g_pt.world.empty()))
+    ImGui::TextDisabled("%s", tr("Nothing here yet. Use \"Open folder\" and drop pack files in, or find some online."));
+  if (!g_pt.entries.empty() && ImGui::BeginTable("packfiles", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY)) {
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn(tr("Name"), ImGuiTableColumnFlags_WidthStretch, 4);
+    ImGui::TableSetupColumn(tr("Size"), ImGuiTableColumnFlags_WidthFixed, 90);
+    ImGui::TableSetupColumn(tr("Added"), ImGuiTableColumnFlags_WidthFixed, 100);
+    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 90);
+    ImGui::TableHeadersRow();
+    for (auto& e : g_pt.entries) {
+      ImGui::PushID(e.name.c_str());
+      ImGui::TableNextRow(0, 32.f);
+      ImGui::TableNextColumn(); ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(e.name.c_str());
+      if (e.isDir) { ImGui::SameLine(0, 8); chip(tr("folder"), pal::accentHi, 0.12f); }
+      ImGui::TableNextColumn(); ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(fmt_size(e.sizeBytes).c_str());
+      ImGui::TableNextColumn(); ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(fmt_date(e.mtime).c_str());
+      ImGui::TableNextColumn();
+      if (danger_button(tr("Delete"), ImVec2(80, 0))) { g_pt.delName = e.name; g_pt.wantDelete = true; }
+      ImGui::PopID();
+    }
+    ImGui::EndTable();
+  }
+  if (g_pt.wantDelete) { ImGui::OpenPopup(tr("Delete pack?")); g_pt.wantDelete = false; }
+  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (ImGui::BeginPopupModal(tr("Delete pack?"), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::Text(tr("Delete \"%s\"?"), g_pt.delName.c_str());
+    ImGui::TextDisabled("%s", tr("This cannot be undone."));
+    ImGui::Spacing();
+    if (danger_button(tr("Delete"), ImVec2(120, 0))) {
+      if (!delete_pack_entry(inst, kind, g_pt.delName, g_pt.world)) toast(tr("Could not delete it."));
+      g_pt.dirty = true;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ghost_button(tr("Cancel"), ImVec2(120, 0))) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+  }
+}
+
+// ---------- updating an installed modpack ----------
+struct PackUpdState {
+  std::string forId;
+  PackState st;
+  bool loaded = false;
+  bool want = false, open = false, showAll = false;
+  int sel = 0;
+  std::shared_ptr<PackVersionsShared> sh;
+} g_pu;
+bool g_packStateDirty = true;
+
+void open_pack_update(const Instance& inst) {
+  g_pu.want = true;
+  g_pu.sel = 0;
+  g_pu.showAll = false;
+  g_pu.sh = std::make_shared<PackVersionsShared>();
+  auto sh = g_pu.sh;
+  PackState st = g_pu.st;
+  std::string key = global_settings().curseforgeKey;
+  std::thread([=] {
+    std::vector<PackVersion> v; std::string err;
+    try { v = list_pack_versions(st.source == "curseforge" ? ModSource::CurseForge : ModSource::Modrinth, st.projectId, "", key); }
+    catch (const std::exception& e) { err = e.what(); }
+    std::lock_guard<std::mutex> l(sh->m);
+    sh->versions = v; sh->err = err; sh->loading = false;
+  }).detach();
+}
+
+void draw_pack_update_dialog(Instance& inst) {
+  if (g_pu.want) { ImGui::OpenPopup(tr("Update modpack")); g_pu.want = false; g_pu.open = true; }
+  if (!g_pu.open || !g_pu.sh) return;
+  ImVec2 vp = ImGui::GetMainViewport()->Size;
+  ImGui::SetNextWindowSize(ImVec2(std::min(700.f, vp.x - 40.f), std::min(540.f, vp.y - 40.f)), ImGuiCond_Always);
+  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18, 16));
+  bool open = true;
+  bool shown = ImGui::BeginPopupModal(tr("Update modpack"), &open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+  ImGui::PopStyleVar();
+  if (!shown) { if (!open) g_pu.open = false; return; }
+  std::vector<PackVersion> vs; std::string err; bool loading;
+  {
+    std::lock_guard<std::mutex> l(g_pu.sh->m);
+    vs = g_pu.sh->versions; err = g_pu.sh->err; loading = g_pu.sh->loading;
+  }
+  int curIdx = find_installed_pack_version(vs, g_pu.st);
+  ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.2f);
+  ImGui::TextUnformatted(ellipsize(inst.name, ImGui::GetContentRegionAvail().x).c_str());
+  ImGui::PopFont();
+  ImGui::TextDisabled("%s", trs("Installed: %s", g_pu.st.versionName.empty() ? g_pu.st.versionNumber : g_pu.st.versionName).c_str());
+  ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(tr("Show beta / alpha")).x - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemInnerSpacing.x);
+  ImGui::Checkbox(tr("Show beta / alpha"), &g_pu.showAll);
+  ImGui::Spacing();
+  std::vector<int> idx;
+  for (int i = 0; i < (int)vs.size(); i++) if (g_pu.showAll || vs[i].type == "release" || i == curIdx) idx.push_back(i);
+  if (idx.empty() && !vs.empty()) for (int i = 0; i < (int)vs.size(); i++) idx.push_back(i);
+  static int lastCount = -1;
+  if ((int)idx.size() != lastCount) {   // list arrived or filter changed: preselect the suggested update
+    lastCount = (int)idx.size();
+    int want = pick_pack_update(vs, g_pu.st);
+    g_pu.sel = 0;
+    for (int k = 0; k < (int)idx.size(); k++) if (idx[k] == want) g_pu.sel = k;
+  }
+  if (g_pu.sel >= (int)idx.size()) g_pu.sel = 0;
+  const float footerH = 70.f + 34.f + ImGui::GetStyle().ItemSpacing.y * 3.f + ImGui::GetStyle().WindowPadding.y + 4.f;
+  const float listH = std::max(100.f, ImGui::GetContentRegionAvail().y - footerH);
+  if (idx.empty()) {
+    ImGui::BeginChild("puempty", ImVec2(0, listH), ImGuiChildFlags_Borders);
+    ImGui::Spacing();
+    if (loading) ImGui::TextDisabled("%s", tr("Loading versions..."));
+    else if (!err.empty()) ImGui::TextWrapped(tr("Could not load versions: %s"), err.c_str());
+    else ImGui::TextDisabled("%s", tr("No downloadable versions."));
+    ImGui::EndChild();
+  } else if (ImGui::BeginTable("puvers", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersOuter, ImVec2(0, listH))) {
+    ImGui::TableSetupColumn(tr("Version"), ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn(tr("Minecraft"), ImGuiTableColumnFlags_WidthFixed, 90);
+    ImGui::TableSetupColumn(tr("Type"), ImGuiTableColumnFlags_WidthFixed, 66);
+    ImGui::TableSetupColumn(tr("Date"), ImGuiTableColumnFlags_WidthFixed, 86);
+    ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 80);
+    ImGui::TableHeadersRow();
+    for (int k = 0; k < (int)idx.size(); k++) {
+      auto& v = vs[idx[k]];
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      ImGui::PushID(k);
+      std::string label = (v.name.empty() ? v.number : v.name) + "##row";
+      if (ImGui::Selectable(label.c_str(), g_pu.sel == k, ImGuiSelectableFlags_SpanAllColumns)) g_pu.sel = k;
+      ImGui::PopID();
+      ImGui::TableNextColumn(); ImGui::TextUnformatted(pack_versions_label(v).c_str());
+      ImGui::TableNextColumn(); ImGui::TextUnformatted(v.type.c_str());
+      ImGui::TableNextColumn(); ImGui::TextUnformatted(v.date.c_str());
+      ImGui::TableNextColumn();
+      if (idx[k] == curIdx) chip(tr("Installed"), pal::accentHi, 0.14f);
+      else if (pack_version_newer(v, g_pu.st)) chip(tr("Newer"), pal::accentHi, 0.14f);
+    }
+    ImGui::EndTable();
+  }
+  const PackVersion* cur = idx.empty() ? nullptr : &vs[idx[g_pu.sel]];
+  ImGui::Spacing();
+  ImGui::BeginChild("puwarn", ImVec2(0, 70.f));
+  ImGui::PushTextWrapPos(0.f);
+  ImGui::TextDisabled("%s", tr("Only files from the modpack are changed: your own mods, worlds and settings stay. Pack files you edited are kept. Back up your worlds first if you are unsure."));
+  if (cur && !cur->gameVersions.empty() && std::find(cur->gameVersions.begin(), cur->gameVersions.end(), inst.mcVersion) == cur->gameVersions.end())
+    ImGui::TextColored(col(pal::soft), "%s", tr("This version is for a different Minecraft version. Worlds may not open in it."));
+  ImGui::PopTextWrapPos();
+  ImGui::EndChild();
+  bool bad = !cur || idx[g_pu.sel] == curIdx || instance_running(inst.id);
+  {
+    float bw = 150.f + 100.f + ImGui::GetStyle().ItemSpacing.x;
+    float x = ImGui::GetContentRegionMax().x - bw;
+    if (x > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(x);
+  }
+  if (bad) ImGui::BeginDisabled();
+  if (accent_button(tr("Update"), ImVec2(150, 34))) {
+    Instance copy = inst;
+    PackVersion pv = *cur;
+    std::string key = global_settings().curseforgeKey, id = inst.id;
+    auto out = std::make_shared<Instance>();
+    auto rep = std::make_shared<PackUpdateReport>();
+    ui_job("Update modpack " + inst.name, [=](Job& j) {
+      std::string e;
+      if (!update_pack(copy, pv, key, &j.prog, *out, rep.get(), &e)) throw std::runtime_error(e);
+    }, [=](Job&) {
+      if (Instance* i = instances().find(id)) *i = *out;
+      g_packStateDirty = true; g_rescanMods = true;
+      std::string msg = trs("Modpack updated: %s files changed, %s removed", std::to_string(rep->written), std::to_string(rep->removed));
+      if (rep->kept) msg += trs(", %s of your edited files kept", std::to_string(rep->kept));
+      toast(msg + ".");
+    });
+    g_pu.open = false;
+    ImGui::CloseCurrentPopup();
+  }
+  if (bad) ImGui::EndDisabled();
+  ImGui::SameLine();
+  if (fit_button(tr("Cancel"), ImVec2(100, 34))) { g_pu.open = false; ImGui::CloseCurrentPopup(); }
+  if (!open) g_pu.open = false;
+  ImGui::EndPopup();
+}
+
+void draw_pack_section(Instance& inst) {
+  if (g_pu.forId != inst.id || g_packStateDirty) {
+    g_pu.forId = inst.id;
+    g_pu.loaded = load_pack_state(inst, g_pu.st) && g_pu.st.updatable();
+    g_packStateDirty = false;
+  }
+  draw_pack_update_dialog(inst);
+  if (!g_pu.loaded) return;
+  section(tr("Modpack"));
+  ImGui::TextUnformatted(trs("Installed from %s: %s", g_pu.st.source == "curseforge" ? "CurseForge" : "Modrinth",
+                             g_pu.st.versionName.empty() ? g_pu.st.versionNumber : g_pu.st.versionName).c_str());
+  if (!g_pu.st.date.empty()) { ImGui::SameLine(); ImGui::TextDisabled("(%s)", g_pu.st.date.c_str()); }
+  if (fit_button(tr("Check for modpack update..."))) open_pack_update(inst);
+}
+
 void draw_instance_info(Instance& inst) {
   ImGui::Text(tr("Folder: %s"), inst.dir().string().c_str());
   ImGui::Text(tr("Minecraft: %s"), inst.mcVersion.c_str());
@@ -2353,6 +2892,7 @@ void draw_instance_info(Instance& inst) {
       }
     ImGui::EndPopup();
   }
+  draw_pack_section(inst);
   section(tr("Notes"));
   if (ImGui::InputTextMultiline("##notes", &inst.notes, ImVec2(-1, 120))) inst.save();
 }
@@ -2422,6 +2962,7 @@ void draw_instance_page() {
   ImGui::PopStyleColor();
   if (nav_item(tr("Mods"), g_instTab == InstTab::Mods)) g_instTab = InstTab::Mods;
   if (nav_item(tr("Download mods"), g_instTab == InstTab::Browse)) g_instTab = InstTab::Browse;
+  if (nav_item(tr("Packs & shaders"), g_instTab == InstTab::Packs)) g_instTab = InstTab::Packs;
   if (nav_item(tr("Worlds"), g_instTab == InstTab::Worlds)) g_instTab = InstTab::Worlds;
   if (nav_item(tr("Screenshots"), g_instTab == InstTab::Screenshots)) g_instTab = InstTab::Screenshots;
   if (nav_item(tr("Settings"), g_instTab == InstTab::Settings)) g_instTab = InstTab::Settings;
@@ -2436,6 +2977,7 @@ void draw_instance_page() {
   switch (g_instTab) {
     case InstTab::Mods: draw_installed_mods(*inst); break;
     case InstTab::Browse: draw_browse(*inst); break;
+    case InstTab::Packs: draw_packs_tab(*inst); break;
     case InstTab::Worlds: draw_worlds(*inst); break;
     case InstTab::Screenshots: draw_screenshots(*inst); break;
     case InstTab::Settings: draw_instance_settings(*inst); break;
@@ -3497,15 +4039,18 @@ void init(GLFWwindow* w) {
   if (!g.lastInstance.empty() && instances().find(g.lastInstance)) g_selInst = g.lastInstance;
 }
 
-bool wants_redraw() {
-  if (!active_jobs().empty()) return true;
-  if (g_page == Page::Skin && (g_skin.autoRotate || g_skin.walk)) return true;
-  if (g_page == Page::Console && g_consoleSel >= 0 && g_consoleSel < (int)g_sessions.size() && !g_sessions[g_consoleSel]->hidden && !g_sessions[g_consoleSel]->st->exited) return true;
-  if (g_toast.size() && ImGui::GetTime() < g_toastUntil) return true;
-  if (IconCache::get().pending() > 0) return true;
-  if (g_animLive) return true;
-  return false;
+// 0 = nothing to animate (sleep until an event), otherwise the frame rate to aim for.
+int redraw_fps() {
+  if (g_animLive) return 60;
+  if (g_page == Page::Skin && (g_skin.autoRotate || g_skin.walk)) return 60;
+  if (!active_jobs().empty()) return 30;
+  if (g_page == Page::Console && g_consoleSel >= 0 && g_consoleSel < (int)g_sessions.size() && !g_sessions[g_consoleSel]->hidden && !g_sessions[g_consoleSel]->st->exited) return 30;
+  if (g_toast.size() && ImGui::GetTime() < g_toastUntil) return 30;
+  if (IconCache::get().pending() > 0) return 30;
+  return 0;
 }
+
+bool wants_redraw() { return redraw_fps() > 0; }
 
 void frame() {
   account_time_update();

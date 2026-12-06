@@ -102,6 +102,32 @@ jobs:
             }
           }
 
+      # Optional code signing. Runs only if the repository has the secrets
+      # WINDOWS_CERT_PFX_BASE64 (base64 of the .pfx) and WINDOWS_CERT_PASSWORD.
+      # Without them the build is simply left unsigned. See SIGNING.md.
+      - name: Sign Windows executables (optional)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          CERT_PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:CERT_B64)) {
+            Write-Host "No signing certificate configured - skipping."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found" }
+          foreach ($exe in Get-ChildItem "build\Release\*.exe") {
+            & $signtool.FullName sign /f $pfx /p $env:CERT_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d "Lumex Launcher" $exe.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signing failed: $($exe.Name)" }
+            & $signtool.FullName verify /pa $exe.FullName
+          }
+          Remove-Item $pfx -Force
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:

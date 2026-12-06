@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LumexLauncher VERSION 0.1.3 LANGUAGES CXX)
+project(LumexLauncher VERSION 0.1.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
@@ -28,7 +28,7 @@ endif()
 add_library(lumcore STATIC
   src/util.cpp src/http.cpp src/archive.cpp src/settings.cpp src/instance.cpp
   src/java.cpp src/mojang.cpp src/loaders.cpp src/process.cpp src/launch.cpp
-  src/auth.cpp src/skin.cpp src/mods.cpp src/image.cpp src/iconcache.cpp src/modpack.cpp src/worlds.cpp src/i18n.cpp src/crash.cpp src/updater.cpp src/theme.cpp)
+  src/auth.cpp src/skin.cpp src/mods.cpp src/image.cpp src/iconcache.cpp src/modpack.cpp src/worlds.cpp src/i18n.cpp src/crash.cpp src/updater.cpp src/theme.cpp src/headless.cpp src/packs.cpp src/packfiles.cpp)
 target_include_directories(lumcore PUBLIC src third_party third_party/nlohmann)
 target_link_libraries(lumcore PUBLIC CURL::libcurl ZLIB::ZLIB Threads::Threads)
 if(WIN32)
@@ -69,11 +69,23 @@ if(WIN32)
     set_target_properties(lumlauncher PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
   endif()
 endif()
+if(WIN32)
+  # Executable icon + version info (shown in Explorer, taskbar and the file properties).
+  enable_language(RC)
+  set(LUMEX_VER_MAJOR ${PROJECT_VERSION_MAJOR})
+  set(LUMEX_VER_MINOR ${PROJECT_VERSION_MINOR})
+  set(LUMEX_VER_PATCH ${PROJECT_VERSION_PATCH})
+  configure_file(windows/lumex.rc.in ${CMAKE_CURRENT_BINARY_DIR}/lumex.rc @ONLY)
+  target_sources(lumlauncher PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/lumex.rc)
+endif()
 if(MSVC)
   target_sources(lumlauncher PRIVATE windows/lumex.manifest)   # UTF-8 code page + long paths
   target_sources(lum-cli PRIVATE windows/lumex.manifest)
 endif()
 target_link_libraries(lumlauncher PRIVATE lumcore imgui)
+if(WIN32)
+  target_link_libraries(lumlauncher PRIVATE winmm)
+endif()
 
 # ---- tests (opt-in: they are developer tools, not shipped to users) ----
 option(LUMEX_BUILD_TESTS "Build the offline unit tests (lum-tests)" OFF)
@@ -97,4 +109,4 @@ add_custom_target(lumex_lang ALL
   COMMENT "Copying translations and assets")
 add_dependencies(lumex_lang lumlauncher)
 install(DIRECTORY lang/ DESTINATION lang)
-install(DIRECTORY assets/ DESTINATION assets)
+install(DIRECTORY assets/ DESTINATION assets)

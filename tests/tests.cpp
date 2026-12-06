@@ -18,6 +18,9 @@
 #include "skin.hpp"
 #include "theme.hpp"
 #include "updater.hpp"
+#include "headless.hpp"
+#include "packs.hpp"
+#include "packfiles.hpp"
 #include "worlds.hpp"
 
 using namespace ftl;
@@ -896,6 +899,136 @@ static void test_crash() {
   fs::remove_all(root);
 }
 
+static void test_headless() {
+  auto a = parse_headless_args({"--root", "x", "--launch", "my-pack", "--account", "Steve"});
+  CHECK(a.launch && a.instance == "my-pack" && a.account == "Steve");
+  a = parse_headless_args({"--launch=abc"});
+  CHECK(a.launch && a.instance == "abc" && a.account.empty());
+  CHECK(!parse_headless_args({"--launch"}).launch);
+  CHECK(!parse_headless_args({}).launch);
+  CHECK(!parse_headless_args({"--account", "x"}).launch);
+  fs::path tmp = fs::temp_directory_path() / ("ftl-test-hl-" + random_hex(4));
+  init_paths(tmp);
+  std::string id = instances().create("Headless Pack", "1.20.1", Loader::Vanilla, "");
+  CHECK(find_instance_id(id) == id);
+  CHECK(find_instance_id("headless pack") == id);   // case-insensitive name
+  CHECK(find_instance_id("nope").empty());
+  CHECK(find_instance_id("").empty());
+  std::string id2 = instances().create("Headless Pack", "1.20.1", Loader::Vanilla, "");
+  CHECK(find_instance_id("Headless Pack").empty());   // ambiguous name
+  CHECK(find_instance_id(id2) == id2);
+}
+
+static void test_packs() {
+  CHECK(modrinth_pack_facets("") == R"([["project_type:modpack"]])");
+  CHECK(modrinth_pack_facets("1.20.1") == R"([["project_type:modpack"],["versions:1.20.1"]])");
+  json mr = json::parse(R"([
+    {"name":"Old","version_number":"1.0","version_type":"release","date_published":"2024-01-02T10:00:00Z","game_versions":["1.19.2"],"loaders":["Fabric"],
+     "files":[{"filename":"old.mrpack","url":"https://cdn.modrinth.com/a/old.mrpack","primary":true,"hashes":{"sha1":"aa"}}]},
+    {"name":"New","version_number":"2.0","version_type":"beta","date_published":"2024-06-02T10:00:00Z","game_versions":["1.20.1","1.20"],"loaders":["fabric"],
+     "files":[{"filename":"readme.txt","url":"https://x/readme.txt","primary":false},{"filename":"new.mrpack","url":"https://cdn.modrinth.com/a/new.mrpack","primary":false,"hashes":{"sha1":"bb"}}]},
+    {"name":"Evil","version_number":"3","version_type":"release","date_published":"2024-07-01T00:00:00Z","files":[{"filename":"../evil.mrpack","url":"https://x/e","primary":true}]},
+    {"name":"NoFiles","files":[]}
+  ])");
+  auto mv = parse_modrinth_pack_versions(mr, "P1");
+  CHECK(mv.size() == 2);
+  CHECK(mv[0].name == "New" && mv[0].filename == "new.mrpack" && mv[0].sha1 == "bb" && mv[0].date == "2024-06-02");
+  CHECK(mv[0].gameVersions.size() == 2 && mv[0].loaders.size() == 1 && mv[0].loaders[0] == "fabric");
+  CHECK(mv[1].loaders[0] == "fabric");   // lower-cased
+  CHECK(pick_default_pack_version(mv) == 1);   // newest *release*, not the newer beta
+  CHECK(pick_default_pack_version({}) == -1);
+  CHECK(pack_versions_label(mv[0]) == "1.20.1 +1");
+  CHECK(pack_versions_label(mv[1]) == "1.19.2");
+
+  json cf = json::parse(R"({"data":[
+    {"id":5001234,"displayName":"Pack 1.2","fileName":"Pack-1.2.zip","releaseType":1,"fileDate":"2024-05-01T00:00:00Z","downloadUrl":"https://edge.forgecdn.net/files/5001/234/Pack-1.2.zip",
+     "hashes":[{"algo":1,"value":"cc"}],"gameVersions":["1.20.1","Forge"]},
+    {"id":5001300,"displayName":"Pack 1.3","fileName":"Pack 1.3.zip","releaseType":2,"fileDate":"2024-06-01T00:00:00Z","downloadUrl":null,"gameVersions":["Fabric","1.20.4"]},
+    {"id":5001301,"displayName":"Server","fileName":"Pack-server.zip","isServerPack":true,"fileDate":"2024-06-02T00:00:00Z","downloadUrl":"https://x/s.zip"},
+    {"id":5001302,"displayName":"Bad","fileName":"../x.zip","fileDate":"2024-06-03T00:00:00Z","downloadUrl":"https://x/b.zip"}
+  ]})");
+  auto cv = parse_curseforge_pack_files(cf, "77");
+  CHECK(cv.size() == 2);
+  CHECK(cv[0].filename == "Pack 1.3.zip" && cv[0].type == "beta");
+  CHECK(cv[0].url.find("edge.forgecdn.net/files/5001/300/") != std::string::npos);   // CDN fallback
+  CHECK(cv[0].loaders.size() == 1 && cv[0].loaders[0] == "fabric" && cv[0].gameVersions.size() == 1 && cv[0].gameVersions[0] == "1.20.4");
+  CHECK(cv[1].sha1 == "cc" && cv[1].loaders[0] == "forge" && cv[1].gameVersions[0] == "1.20.1");
+  CHECK(pick_default_pack_version(cv) == 1);
+  CHECK(parse_curseforge_pack_files(json::object(), "1").empty());
+}
+
+static void test_pack_update() {
+  fs::path tmp = fs::temp_directory_path() / ("ftl-test-pu-" + random_hex(4));
+  init_paths(tmp);
+  // state json round trip, unsafe keys dropped
+  PackState a; a.source = "modrinth"; a.projectId = "P"; a.versionName = "v1"; a.versionNumber = "1.0"; a.date = "2024-01-01";
+  a.files["mods/a.jar"] = ""; a.files["config/c.toml"] = "h1";
+  CHECK(pack_state_to_json_roundtrip_ok(a));
+  json bad = pack_state_to_json(a); bad["files"]["../evil"] = "x";
+  CHECK(pack_state_from_json(bad).files.size() == 2);
+  CHECK(a.updatable() && !PackState().updatable());
+
+  // plan: old pack had a.jar, b.jar, c.toml, d.toml, e.toml ; new has a.jar(new), c.toml, d.toml, e.toml, f.toml
+  fs::path game = tmp / "game";
+  write_file(game / "config" / "c.toml", "orig-c");   // untouched by the user -> replaced
+  write_file(game / "config" / "d.toml", "user edited");   // edited -> kept
+  write_file(game / "config" / "e.toml", "same-as-new");   // already identical -> nothing to do
+  PackState o, n;
+  o.files = {{"mods/a.jar", ""}, {"mods/b.jar", ""}, {"config/c.toml", sha1_hex("orig-c")}, {"config/d.toml", sha1_hex("orig-d")}, {"config/e.toml", sha1_hex("old-e")}};
+  n.files = {{"mods/a.jar", ""}, {"config/c.toml", sha1_hex("new-c")}, {"config/d.toml", sha1_hex("new-d")}, {"config/e.toml", sha1_hex("same-as-new")}, {"config/f.toml", sha1_hex("f")}};
+  PackUpdatePlan pl = plan_pack_update(o, n, game);
+  CHECK(pl.remove == std::vector<std::string>{"mods/b.jar"});
+  std::set<std::string> w(pl.write.begin(), pl.write.end());
+  CHECK(w.count("mods/a.jar") && w.count("config/c.toml") && w.count("config/f.toml") && !w.count("config/d.toml") && !w.count("config/e.toml"));
+  CHECK(pl.keep == std::vector<std::string>{"config/d.toml"});
+
+  // versions
+  std::vector<PackVersion> vs(3);
+  vs[0].name = "v3"; vs[0].number = "3.0"; vs[0].type = "beta"; vs[0].date = "2024-03-01";
+  vs[1].name = "v2"; vs[1].number = "2.0"; vs[1].type = "release"; vs[1].date = "2024-02-01";
+  vs[2].name = "v1"; vs[2].number = "1.0"; vs[2].type = "release"; vs[2].date = "2024-01-01";
+  CHECK(find_installed_pack_version(vs, a) == 2);
+  CHECK(pick_pack_update(vs, a) == 1);   // newest release, not the newer beta
+  PackState cur = a; cur.versionName = "v2"; cur.versionNumber = "2.0"; cur.date = "2024-02-01";
+  CHECK(pick_pack_update(vs, cur) == 0);   // only a beta is newer
+  cur.versionName = "v3"; cur.versionNumber = "3.0"; cur.date = "2024-03-01";
+  CHECK(pick_pack_update(vs, cur) == -1);
+  CHECK(!pack_version_newer(vs[2], a));
+  PackState nodate; CHECK(!pack_version_newer(vs[0], nodate));
+  fs::remove_all(tmp);
+}
+
+static void test_packfiles() {
+  fs::path tmp = fs::temp_directory_path() / ("ftl-test-pf-" + random_hex(4));
+  init_paths(tmp);
+  std::string id = instances().create("PF", "1.20.1", Loader::Vanilla, "");
+  Instance* inst = instances().find(id);
+  CHECK(list_pack_entries(*inst, PackKind::Resource).empty());   // folder missing
+  write_file(inst->gameDir() / "resourcepacks" / "a.zip", std::string(100, 'x'));
+  write_file(inst->gameDir() / "resourcepacks" / "notes.txt", "x");
+  write_file(inst->gameDir() / "resourcepacks" / "folderpack" / "pack.mcmeta", "{}");
+  write_file(inst->gameDir() / "resourcepacks" / ".hidden.zip", "x");
+  auto rp = list_pack_entries(*inst, PackKind::Resource);
+  CHECK(rp.size() == 2);
+  bool sawDir = false, sawZip = false;
+  for (auto& e : rp) { if (e.name == "folderpack" && e.isDir && e.sizeBytes == 2) sawDir = true; if (e.name == "a.zip" && !e.isDir && e.sizeBytes == 100) sawZip = true; }
+  CHECK(sawDir && sawZip);
+  CHECK(is_pack_entry_name("x.ZIP", false) && !is_pack_entry_name("x.jar", false) && is_pack_entry_name("dir", true) && !is_pack_entry_name("", true));
+  // data packs live inside a world; bad world names are refused
+  write_file(inst->gameDir() / "saves" / "W1" / "datapacks" / "dp.zip", "z");
+  CHECK(list_pack_entries(*inst, PackKind::Data, "W1").size() == 1);
+  CHECK(list_pack_entries(*inst, PackKind::Data, "../W1").empty());
+  CHECK(pack_folder(*inst, PackKind::Data, "a/b").empty());
+  // delete
+  CHECK(!delete_pack_entry(*inst, PackKind::Resource, "../x"));
+  CHECK(!delete_pack_entry(*inst, PackKind::Resource, "missing.zip"));
+  CHECK(delete_pack_entry(*inst, PackKind::Resource, "a.zip"));
+  CHECK(delete_pack_entry(*inst, PackKind::Resource, "folderpack"));
+  CHECK(list_pack_entries(*inst, PackKind::Resource).empty());
+  CHECK(delete_pack_entry(*inst, PackKind::Data, "dp.zip", "W1"));
+  fs::remove_all(tmp);
+}
+
 int main() {
   test_strings_hash();
   test_rules_libs();
@@ -923,6 +1056,10 @@ int main() {
   test_cf_pack();
   test_elyby();
   test_theme();
+  test_headless();
+  test_packs();
+  test_pack_update();
+  test_packfiles();
   std::cout << (checks - failures) << "/" << checks << " checks passed\n";
   return failures ? 1 : 0;
 }

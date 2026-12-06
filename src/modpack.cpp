@@ -62,6 +62,80 @@ static void copy_tree(const fs::path& from, const fs::path& to) {
   fs::copy(from, to, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
 }
 
+static bool is_replaced_dir(const std::string& rel) {
+  return starts_with(rel, "mods/") || starts_with(rel, "resourcepacks/") || starts_with(rel, "shaderpacks/");
+}
+
+static void list_tree_rel(const fs::path& root, std::vector<std::string>& out) {
+  std::error_code ec;
+  if (!fs::exists(root, ec)) return;
+  for (auto it = fs::recursive_directory_iterator(root, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+    if (it->is_regular_file()) out.push_back(fs::relative(it->path(), root, ec).generic_string());
+}
+
+// Remembers which files a pack delivered. `overrideRels` are paths inside the unpacked overrides folders.
+static void record_pack_files(const Instance& inst, const std::vector<std::string>& downloadedRels, const std::vector<std::string>& overrideRels) {
+  PackState st;
+  auto add = [&](const std::string& rel) {
+    if (!safe_relative_path(rel)) return;
+    st.files[rel] = is_replaced_dir(rel) ? std::string() : sha1_file(inst.gameDir() / fs::u8path(rel));
+  };
+  for (auto& r : overrideRels) add(r);
+  for (auto& r : downloadedRels) add(r);
+  save_pack_state(inst, st);
+}
+
+json pack_state_to_json(const PackState& st) {
+  json j;
+  j["source"] = st.source; j["projectId"] = st.projectId; j["versionName"] = st.versionName;
+  j["versionNumber"] = st.versionNumber; j["date"] = st.date;
+  j["files"] = json::object();
+  for (auto& [k, v] : st.files) j["files"][k] = v;
+  return j;
+}
+
+PackState pack_state_from_json(const json& j) {
+  PackState st;
+  if (!j.is_object()) return st;
+  st.source = j.value("source", ""); st.projectId = j.value("projectId", "");
+  st.versionName = j.value("versionName", ""); st.versionNumber = j.value("versionNumber", ""); st.date = j.value("date", "");
+  if (j.contains("files") && j["files"].is_object())
+    for (auto it = j["files"].begin(); it != j["files"].end(); ++it)
+      if (it.value().is_string() && safe_relative_path(it.key())) st.files[it.key()] = it.value().get<std::string>();
+  return st;
+}
+
+bool pack_state_to_json_roundtrip_ok(const PackState& st) {
+  PackState b = pack_state_from_json(pack_state_to_json(st));
+  return b.source == st.source && b.projectId == st.projectId && b.versionName == st.versionName && b.files == st.files;
+}
+
+bool load_pack_state(const Instance& inst, PackState& out) {
+  std::error_code ec;
+  fs::path f = inst.dir() / "pack.json";
+  if (!fs::exists(f, ec)) return false;
+  out = pack_state_from_json(load_json(f));
+  return !out.files.empty() || out.updatable();
+}
+
+bool save_pack_state(const Instance& inst, const PackState& st) { return save_json(inst.dir() / "pack.json", pack_state_to_json(st)); }
+
+PackUpdatePlan plan_pack_update(const PackState& oldSt, const PackState& newSt, const fs::path& gameDir) {
+  PackUpdatePlan p;
+  for (auto& [rel, h] : oldSt.files) if (!newSt.files.count(rel)) p.remove.push_back(rel);
+  std::error_code ec;
+  for (auto& [rel, newHash] : newSt.files) {
+    if (is_replaced_dir(rel)) { p.write.push_back(rel); continue; }
+    fs::path dest = gameDir / fs::u8path(rel);
+    if (!fs::exists(dest, ec)) { p.write.push_back(rel); continue; }
+    auto o = oldSt.files.find(rel);
+    if (o != oldSt.files.end() && !o->second.empty() && sha1_file(dest) == o->second) { p.write.push_back(rel); continue; }   // user never touched it
+    if (!newHash.empty() && sha1_file(dest) == newHash) continue;   // already identical
+    p.keep.push_back(rel);
+  }
+  return p;
+}
+
 bool parse_curseforge_manifest(const json& m, CfPackInfo& out, std::string* err) {
   auto fail = [&](const std::string& s) { if (err) *err = s; return false; };
   out = CfPackInfo();
@@ -192,12 +266,14 @@ static bool import_curseforge(const fs::path& pack, const std::string& txt, cons
   fs::remove_all(tmp, ec);
   if (!unzip(pack, tmp, &e)) return rollback(e);
   fs::path game = inst.gameDir();
-  if (!info.overrides.empty()) copy_tree(tmp / info.overrides, game);
+  std::vector<std::string> ovr, dlRels;
+  if (!info.overrides.empty()) { copy_tree(tmp / info.overrides, game); list_tree_rel(tmp / info.overrides, ovr); }
   fs::remove_all(tmp, ec);
-  for (auto& it : items) it.path = (game / it.path).string();
+  for (auto& it : items) { dlRels.push_back(it.path); it.path = (game / it.path).string(); }
   if (p) p->set_msg("Downloading " + std::to_string(items.size()) + " files");
   if (!download_all(items, 6, p, &e)) return rollback("download failed: " + e);
   inst.save();
+  record_pack_files(inst, dlRels, ovr);
   out = inst;
   launcher_log().push("[modpack] imported CurseForge pack " + inst.name + " (" + std::to_string(items.size()) + " files)");
   return true;
@@ -241,13 +317,17 @@ bool import_mrpack(const fs::path& pack, Progress* p, Instance& out, std::string
   fs::path game = inst.gameDir();
   copy_tree(tmp / "overrides", game);
   copy_tree(tmp / "client-overrides", game);
+  std::vector<std::string> ovr, dlRels;
+  list_tree_rel(tmp / "overrides", ovr);
+  list_tree_rel(tmp / "client-overrides", ovr);
   fs::remove_all(tmp, ec);
 
   std::vector<DlItem> items = info.files;
-  for (auto& it : items) it.path = (game / it.path).string();
+  for (auto& it : items) { dlRels.push_back(it.path); it.path = (game / it.path).string(); }
   if (p) p->set_msg("Downloading " + std::to_string(items.size()) + " files");
   if (!download_all(items, 6, p, &e)) return rollback("download failed: " + e);
   inst.save();
+  record_pack_files(inst, dlRels, ovr);
   out = inst;
   launcher_log().push("[modpack] imported " + info.name + " (" + std::to_string(items.size()) + " files)");
   return true;
