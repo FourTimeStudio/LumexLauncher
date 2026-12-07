@@ -2,6 +2,8 @@
 // Copyright (C) 2026 FourTimeStudio
 #define IMGUI_DEFINE_MATH_OPERATORS
 #include "ui.hpp"
+#include "headless.hpp"
+#include "extimport.hpp"
 
 #include <GLFW/glfw3.h>
 
@@ -370,6 +372,9 @@ void help(const char* text) {
   if (ImGui::IsItemHovered()) ImGui::SetTooltip(tr("%s"), text);
 }
 
+// Where the editors of the per-instance settings start: wide enough for the longest label + "(?)" at any UI scale.
+float override_col() { return std::max(210.f, ImGui::GetFontSize() * 17.f); }
+
 // "Override" checkbox + editor. When unchecked the instance inherits the global value.
 template <class T, class Editor>
 bool override_row(const char* label, std::optional<T>& opt, const T& globalValue, Editor editor, const char* tip = nullptr) {
@@ -385,7 +390,7 @@ bool override_row(const char* label, std::optional<T>& opt, const T& globalValue
   ImGui::AlignTextToFramePadding();
   ImGui::TextUnformatted(label);
   if (tip) help(tip);
-  ImGui::SameLine(210.f);
+  ImGui::SameLine(override_col());
   ImGui::SetNextItemWidth(320.f);
   if (on) {
     changed |= editor(*opt);
@@ -498,6 +503,38 @@ std::string first_glyph(const std::string& s) {
 }
 
 // Button that never clips its text when a translation is longer than the width the layout assumed.
+// Registers the sentences friendly_network_error() can return, so they are extracted for translation.
+[[maybe_unused]] const char* const kNetMsgs[] = {
+  N_("The site is limiting requests. Wait a minute and try again."), N_("The site refused the request (access denied)."),
+  N_("Not found on the site."), N_("The site has a problem right now. Try again later."),
+  N_("Could not find the server. Check your internet connection."), N_("The server took too long to answer. Try again."),
+  N_("A secure connection could not be made. Check the date and time on this computer."),
+  N_("Could not reach the server. Check your internet connection and try again."),
+};
+
+// Error line: a short human sentence, the raw text on hover.
+void draw_error_text(const std::string& raw) {
+  std::string f = friendly_network_error(raw);
+  ImGui::PushStyleColor(ImGuiCol_Text, col(pal::accentHi));
+  ImGui::PushTextWrapPos();
+  ImGui::TextUnformatted(f.empty() ? raw.substr(0, 240).c_str() : tr(f.c_str()));
+  ImGui::PopTextWrapPos();
+  ImGui::PopStyleColor();
+  if (!f.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", raw.substr(0, 400).c_str());
+}
+
+// Splits the card's inner width between Install / Versions / Page so buttons never look squashed.
+void card_button_widths(float out[3]) {
+  float avail = ImGui::GetContentRegionAvail().x - 16.f;
+  float pad = ImGui::GetStyle().FramePadding.x * 2 + 12.f;
+  float wi = ImGui::CalcTextSize(tr("Install")).x + pad;
+  float wv = ImGui::CalcTextSize(tr("Versions...")).x + pad;
+  float wp = ImGui::CalcTextSize(tr("Page")).x + pad;
+  float sum = wi + wv + wp, extra = avail - sum;
+  if (extra < 0) extra = 0;
+  out[0] = wi + extra * 0.30f; out[1] = wv + extra * 0.45f; out[2] = wp + extra * 0.25f;
+}
+
 bool fit_button(const char* label, ImVec2 size = ImVec2(0, 0)) {
   if (size.x > 0.f) size.x = std::max(size.x, ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.f + 4.f);
   return ImGui::Button(label, size);
@@ -1073,7 +1110,7 @@ void draw_new_instance_popup() {
   {
     std::lock_guard<std::mutex> l(g_manifest.m);
     if (g_manifest.loading) ImGui::TextDisabled("%s", tr("Loading versions..."));
-    if (!g_manifest.err.empty()) ImGui::TextColored(col(pal::accentHi), "%s", g_manifest.err.c_str());
+    if (!g_manifest.err.empty()) draw_error_text(g_manifest.err);
   }
   if (g_new.mcIdx >= (int)vers.size()) g_new.mcIdx = 0;
   std::string mc = vers.empty() ? "" : vers[g_new.mcIdx].id;
@@ -1108,7 +1145,7 @@ void draw_new_instance_popup() {
     request_loader_versions(L, mc);
     std::lock_guard<std::mutex> l(g_loaderVers.m);
     if (g_loaderVers.loading) { ImGui::TextDisabled("%s", trs("Loading %s versions...", loader_label(L)).c_str()); canCreate = false; }
-    else if (!g_loaderVers.err.empty()) { ImGui::TextColored(col(pal::accentHi), "%s", g_loaderVers.err.c_str()); canCreate = false; }
+    else if (!g_loaderVers.err.empty()) { draw_error_text(g_loaderVers.err); canCreate = false; }
     else if (g_loaderVers.value.empty()) { ImGui::TextColored(col(pal::soft), "%s has no builds for Minecraft %s", loader_label(L), mc.c_str()); canCreate = false; }
     else {
       if (g_new.lvIdx >= (int)g_loaderVers.value.size()) g_new.lvIdx = 0;
@@ -1190,6 +1227,92 @@ struct PackBrowseState {
   std::shared_ptr<PackVersionsShared> sh;
 } g_packs;
 void draw_pack_browser();
+
+// ---------- import from other launchers ----------
+struct ExtState {
+  bool open = false, scanned = false;
+  std::vector<ExtCandidate> cands;
+  std::vector<char> sel;
+  bool worlds = true;
+  std::string folder;
+} g_ext;
+
+void ext_scan() {
+  g_ext.cands = detect_external(g_ext.folder.empty() ? fs::path() : fs::u8path(trim(g_ext.folder)));
+  g_ext.sel.assign(g_ext.cands.size(), 1);
+  g_ext.scanned = true;
+}
+
+int ext_selected_count() { int n = 0; for (char c : g_ext.sel) n += c ? 1 : 0; return n; }
+
+// Creates the selected instances right away; their files are copied in the background.
+void ext_import_selected() {
+  auto done = std::make_shared<std::atomic<int>>(0);
+  int total = ext_selected_count();
+  ExtCopyOptions opt; opt.worlds = g_ext.worlds;
+  for (size_t i = 0; i < g_ext.cands.size() && i < g_ext.sel.size(); i++) {
+    if (!g_ext.sel[i]) continue;
+    ExtCandidate c = g_ext.cands[i];
+    std::string id = instances().create(c.name, c.mcVersion, c.loader, c.loaderVersion);
+    Instance* inst = instances().find(id);
+    if (!inst) continue;
+    fs::path dest = inst->gameDir();
+    g_selInst = id;
+    ui_job("Import " + c.name, [c, dest, opt](Job& j) { copy_external(c, dest, opt, &j.prog); },
+           [done, total, c](Job&) { if (++*done == total) toast(total == 1 ? trs("Imported \"%s\".", c.name) : trs("Imported %s instances.", std::to_string(total))); });
+  }
+}
+
+void draw_ext_list(float listH) {
+  if (!g_ext.scanned) ext_scan();
+  if (g_ext.cands.empty()) {
+    ImGui::TextDisabled("%s", tr("No instances from other launchers found. Choose a folder below (a .minecraft folder or a Prism/MultiMC instances folder)."));
+  } else {
+    ImGui::BeginChild("extlist", ImVec2(0, listH), ImGuiChildFlags_Borders);
+    for (size_t i = 0; i < g_ext.cands.size(); i++) {
+      auto& c = g_ext.cands[i];
+      bool on = g_ext.sel[i] != 0;
+      std::string label = c.name + "##ext" + std::to_string(i);
+      if (ImGui::Checkbox(label.c_str(), &on)) g_ext.sel[i] = on;
+      std::string info = c.source + "  ·  " + c.mcVersion;
+      if (c.loader != Loader::Vanilla) info += "  ·  " + std::string(loader_label(c.loader)) + (c.loaderVersion.empty() ? "" : " " + c.loaderVersion);
+      ImGui::Indent(30.f);
+      ImGui::TextDisabled("%s", info.c_str());
+      ImGui::Unindent(30.f);
+      ImGui::Dummy(ImVec2(0, 4));
+    }
+    ImGui::EndChild();
+    ImGui::Checkbox(tr("Copy worlds too"), &g_ext.worlds);
+    help(tr("Worlds can be large. Mods, configs, resource packs, shaders, settings and the server list are always copied. The original files stay untouched."));
+  }
+  ImGui::SetNextItemWidth(300);
+  ImGui::InputTextWithHint("##extfolder", tr("Other folder (optional)"), &g_ext.folder);
+  ImGui::SameLine();
+  if (ghost_button(tr("Scan"))) ext_scan();
+}
+
+void draw_ext_popup() {
+  if (g_ext.open) { ImGui::OpenPopup(tr("Import from another launcher")); g_ext.open = false; g_ext.scanned = false; }
+  ImGui::SetNextWindowSizeConstraints(ImVec2(620, 0), ImVec2(620, FLT_MAX));
+  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (!ImGui::BeginPopupModal(tr("Import from another launcher"), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+  ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+  ImGui::TextDisabled("%s", tr("Bring instances over from TLauncher, the official launcher, Prism Launcher or MultiMC."));
+  ImGui::PopTextWrapPos();
+  ImGui::Spacing();
+  draw_ext_list(220);
+  ImGui::Spacing();
+  const float bw = 120.f;
+  float rx = ImGui::GetContentRegionMax().x - bw * 2 - 8;
+  if (rx > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(rx);
+  bool any = ext_selected_count() > 0;
+  if (!any) ImGui::BeginDisabled();
+  if (accent_button(tr("Import"), ImVec2(bw, 0))) { ext_import_selected(); ImGui::CloseCurrentPopup(); }
+  if (!any) ImGui::EndDisabled();
+  ImGui::SameLine();
+  if (ghost_button(tr("Cancel"), ImVec2(bw, 0))) ImGui::CloseCurrentPopup();
+  ImGui::EndPopup();
+}
 
 struct ImportState {
   bool open = false;
@@ -1311,8 +1434,12 @@ void instance_context_menu(Instance& i) {
   if (ImGui::MenuItem(tr("Change icon..."))) { g_editId = i.id; g_wantIcon = true; }
   if (ImGui::MenuItem(tr("Instance folder"))) open_folder(i.dir());
   if (ImGui::MenuItem(tr("Copy instance"))) { std::string id = instances().duplicate(i.id); if (!id.empty()) g_selInst = id; }
+  if (ImGui::MenuItem(tr("Create desktop shortcut"))) {
+    std::string err, p = create_desktop_shortcut(i.id, i.name, &err);
+    toast(p.empty() ? tr("Could not create the shortcut: ") + err : tr("Shortcut created: ") + p);
+  }
   if (ImGui::MenuItem(tr("Copy shortcut command"))) {
-    ImGui::SetClipboardText(("\"" + self_exe().u8string() + "\" --launch " + i.id).c_str());
+    ImGui::SetClipboardText(("\"" + (appimage_path().empty() ? self_exe() : appimage_path()).u8string() + "\" --launch " + i.id).c_str());
     toast(tr("Copied. Use it as the target of a desktop shortcut to start this instance without the launcher window."));
   }
   ImGui::Separator();
@@ -1465,6 +1592,8 @@ void draw_import_popup() {
   ImGui::Separator();
   ImGui::Spacing();
 
+  if (ghost_button(tr("From another launcher..."))) { g_ext.open = true; g_import = ImportState(); ImGui::CloseCurrentPopup(); }
+  ImGui::Spacing();
   const float btnW = 120.f;
   ImGui::TextDisabled("%s", hasPath ? fileName.c_str() : tr("No file selected"));
   float rightX = ImGui::GetContentRegionMax().x - (btnW * 2.f + 8.f);
@@ -1844,7 +1973,7 @@ void draw_versions_dialog() {
     ImGui::BeginChild("verempty", ImVec2(0, listH), ImGuiChildFlags_Borders);
     ImGui::Spacing();
     if (loading) ImGui::TextDisabled("%s", tr("Loading versions..."));
-    else if (!err.empty()) ImGui::TextWrapped(tr("Could not load versions: %s"), err.c_str());
+    else if (!err.empty()) draw_error_text(err);
     else ImGui::TextDisabled("%s", tr("No compatible versions for this instance."));
     ImGui::EndChild();
   }
@@ -1985,11 +2114,12 @@ void draw_browse_tile(Instance& inst, const ModHit& h, float w, float hgt) {
 
   bool bad = browse_install_blocked(inst);
   if (bad) ImGui::BeginDisabled();
-  if (accent_button(tr("Install"), ImVec2(0, 34))) browse_install(inst, h);
-  ImGui::SameLine(0, 6);
-  if (fit_button(tr("Versions..."), ImVec2(0, 34))) open_versions(inst, h.source, (ContentType)g_browse.type, h.id, h.title);
-  ImGui::SameLine(0, 6);
-  if (fit_button(tr("Page"), ImVec2(0, 34)) && !h.pageUrl.empty()) open_url(h.pageUrl);
+  float bw[3]; card_button_widths(bw);
+  if (accent_button(tr("Install"), ImVec2(bw[0], 34))) browse_install(inst, h);
+  ImGui::SameLine(0, 8);
+  if (fit_button(tr("Versions..."), ImVec2(bw[1], 34))) open_versions(inst, h.source, (ContentType)g_browse.type, h.id, h.title);
+  ImGui::SameLine(0, 8);
+  if (fit_button(tr("Page"), ImVec2(bw[2], 34)) && !h.pageUrl.empty()) open_url(h.pageUrl);
   if (bad) ImGui::EndDisabled();
 
   ImGui::EndChild();
@@ -2075,7 +2205,7 @@ void draw_browse(Instance& inst) {
     errNow = g_browse.res.err;
   }
   if (loadingNow) ImGui::TextDisabled("%s", tr("Searching..."));
-  if (!errNow.empty()) { ImGui::PushStyleColor(ImGuiCol_Text, col(pal::accentHi)); ImGui::TextWrapped(tr("%s"), errNow.substr(0, 220).c_str()); ImGui::PopStyleColor(); }
+  if (!errNow.empty()) draw_error_text(errNow);
   if (g_browse.tiles) {
     const float gap = 10.f, minW = 285.f, cardH = 176.f;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -2255,7 +2385,7 @@ void draw_pack_versions_dialog() {
     ImGui::BeginChild("pverempty", ImVec2(0, listH), ImGuiChildFlags_Borders);
     ImGui::Spacing();
     if (loading) ImGui::TextDisabled("%s", tr("Loading versions..."));
-    else if (!err.empty()) ImGui::TextWrapped(tr("Could not load versions: %s"), err.c_str());
+    else if (!err.empty()) draw_error_text(err);
     else ImGui::TextDisabled("%s", tr("No downloadable versions."));
     ImGui::EndChild();
   } else if (ImGui::BeginTable("pvers", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersOuter, ImVec2(0, listH))) {
@@ -2323,11 +2453,12 @@ void draw_pack_card(const ModHit& h, float w, float hgt) {
   ImGui::TextDisabled("%s", ellipsize(h.summary, innerW).c_str());
   if (ImGui::IsItemHovered() && !h.summary.empty()) { ImGui::SetNextWindowSize(ImVec2(360, 0)); ImGui::BeginTooltip(); ImGui::PushTextWrapPos(350.f); ImGui::TextUnformatted(h.summary.c_str()); ImGui::PopTextWrapPos(); ImGui::EndTooltip(); }
   ImGui::TextDisabled("%s", (fmt_count(h.downloads) + " " + tr("downloads")).c_str());
-  if (accent_button(tr("Install"), ImVec2(0, 34))) quick_install_pack(h);
-  ImGui::SameLine(0, 6);
-  if (fit_button(tr("Versions..."), ImVec2(0, 34))) open_pack_versions(h);
-  ImGui::SameLine(0, 6);
-  if (fit_button(tr("Page"), ImVec2(0, 34)) && !h.pageUrl.empty()) open_url(h.pageUrl);
+  float bw[3]; card_button_widths(bw);
+  if (accent_button(tr("Install"), ImVec2(bw[0], 34))) quick_install_pack(h);
+  ImGui::SameLine(0, 8);
+  if (fit_button(tr("Versions..."), ImVec2(bw[1], 34))) open_pack_versions(h);
+  ImGui::SameLine(0, 8);
+  if (fit_button(tr("Page"), ImVec2(bw[2], 34)) && !h.pageUrl.empty()) open_url(h.pageUrl);
   ImGui::EndChild();
   ImGui::PopID();
 }
@@ -2372,7 +2503,7 @@ void draw_pack_browser() {
     r = g_packs.res.value; loadingNow = g_packs.res.loading; errNow = g_packs.res.err;
   }
   if (loadingNow) ImGui::TextDisabled("%s", tr("Searching..."));
-  if (!errNow.empty()) { ImGui::PushStyleColor(ImGuiCol_Text, col(pal::accentHi)); ImGui::TextWrapped(tr("%s"), errNow.substr(0, 220).c_str()); ImGui::PopStyleColor(); }
+  if (!errNow.empty()) draw_error_text(errNow);
 
   const float gap = 10.f, minW = 270.f, cardH = 160.f;
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -2620,7 +2751,7 @@ void draw_instance_settings(Instance& inst) {
   ch |= override_row<bool>(tr("Manage Java automatically"), s.autoJava, g.autoJava, edit_bool, tr("Downloads the Java version this Minecraft needs."));
   ch |= override_row<std::string>(tr("Java executable"), s.javaPath, g.javaPath, edit_str, tr("Used when automatic Java is off."));
   if (s.javaPath.has_value()) {
-    ImGui::SetCursorPosX(210.f + 18.f);
+    ImGui::SetCursorPosX(override_col() + 18.f);
     if (ImGui::SmallButton(tr("Detect installed Java..."))) {
       std::string id = inst.id;
       open_java_picker([id](const std::string& p) { if (Instance* i = instances().find(id)) { i->settings.javaPath = p; i->save(); } });
@@ -2920,7 +3051,7 @@ void draw_pack_update_dialog(Instance& inst) {
     ImGui::BeginChild("puempty", ImVec2(0, listH), ImGuiChildFlags_Borders);
     ImGui::Spacing();
     if (loading) ImGui::TextDisabled("%s", tr("Loading versions..."));
-    else if (!err.empty()) ImGui::TextWrapped(tr("Could not load versions: %s"), err.c_str());
+    else if (!err.empty()) draw_error_text(err);
     else ImGui::TextDisabled("%s", tr("No downloadable versions."));
     ImGui::EndChild();
   } else if (ImGui::BeginTable("puvers", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersOuter, ImVec2(0, listH))) {
@@ -4236,6 +4367,168 @@ void update_discord_presence() {
   discord().set(a);
 }
 
+// ---------- first-run welcome wizard ----------
+struct Welcome { int step = 0; bool open = false, decided = false, hasImport = false, imported = false; } g_welcome;
+
+void finish_welcome(bool createInstance) {
+  global_settings().firstRunDone = true;
+  g_settingsDirty = true;
+  g_welcome = Welcome(); g_welcome.decided = true;
+  if (createInstance) g_new.open = true;
+  ImGui::CloseCurrentPopup();
+}
+
+void draw_welcome() {
+  auto& gs = global_settings();
+  if (!g_welcome.decided) {
+    g_welcome.decided = true;
+    if (gs.firstRunDone) return;
+    if (!instances().all().empty() || !accounts().all().empty()) { gs.firstRunDone = true; g_settingsDirty = true; return; }   // existing user
+    g_welcome.open = true;
+    ext_scan();
+    g_welcome.hasImport = !g_ext.cands.empty();
+  }
+  if (g_welcome.open) { ImGui::OpenPopup(tr("Welcome")); g_welcome.open = false; }
+  ImGui::SetNextWindowSizeConstraints(ImVec2(540, 0), ImVec2(540, FLT_MAX));
+  ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+  if (!ImGui::BeginPopupModal(tr("Welcome"), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) return;
+
+  const int kSteps = g_welcome.hasImport ? 4 : 3;
+  const int kind = (!g_welcome.hasImport && g_welcome.step >= 2) ? g_welcome.step + 1 : g_welcome.step;   // 0 lang, 1 account, 2 import, 3 done
+  // step dots
+  {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    for (int i = 0; i < kSteps; i++) dl->AddCircleFilled(ImVec2(p.x + 6 + i * 18, p.y + 6), 4.f, i == g_welcome.step ? col32(pal::accent) : col32(pal::border));
+    ImGui::Dummy(ImVec2(0, 16));
+  }
+  const float W = ImGui::GetContentRegionAvail().x;
+  bool next = false, back = false;
+  switch (kind) {
+    case 0: {
+      ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.6f);
+      ImGui::TextUnformatted(tr("Welcome to Lumex Launcher"));
+      ImGui::PopFont();
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + W);
+      ImGui::TextDisabled("%s", tr("Let's get you playing in three quick steps. You can change everything later in Settings."));
+      ImGui::PopTextWrapPos();
+      section(tr("Language"));
+      static std::vector<Language> langs = i18n_available(i18n_dirs());
+      std::string curName = gs.language.empty() ? std::string(tr("System default")) : gs.language;
+      for (auto& l : langs) if (l.code == gs.language) curName = l.name;
+      ImGui::SetNextItemWidth(260);
+      if (ImGui::BeginCombo("##wlang", curName.c_str())) {
+        if (ImGui::Selectable(tr("System default"), gs.language.empty())) { gs.language.clear(); i18n_set(system_language(), i18n_dirs()); g_settingsDirty = true; }
+        for (auto& l : langs)
+          if (ImGui::Selectable((l.name + "##wl" + l.code).c_str(), l.code == gs.language)) { gs.language = l.code; i18n_set(l.code, i18n_dirs()); g_settingsDirty = true; }
+        ImGui::EndCombo();
+      }
+      section(tr("Theme"));
+      bool dark = gs.theme != "light";
+      if (dark ? accent_button(tr("Dark"), ImVec2(120, 32)) : fit_button(tr("Dark"), ImVec2(120, 32))) { gs.theme = "dark"; g_settingsDirty = true; }
+      ImGui::SameLine(0, 8);
+      if (!dark ? accent_button(tr("Light"), ImVec2(120, 32)) : fit_button(tr("Light"), ImVec2(120, 32))) { gs.theme = "light"; g_settingsDirty = true; }
+      break;
+    }
+    case 1: {
+      ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.6f);
+      ImGui::TextUnformatted(tr("Add your account"));
+      ImGui::PopFont();
+      if (!accounts().all().empty()) {
+        const Account* sel = accounts().find(gs.selectedAccount);
+        if (!sel) sel = &accounts().all()[0];
+        ImGui::Spacing();
+        ImGui::TextColored(col(pal::accent), "%s", trs("Signed in as %s", sel->name).c_str());
+        break;
+      }
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + W);
+      ImGui::TextDisabled("%s", tr("Sign in with Microsoft to play online, or pick an offline name for singleplayer."));
+      ImGui::PopTextWrapPos();
+      section(tr("Microsoft account"));
+      bool busy = g_ms.job && !g_ms.job->done;
+      if (!busy) {
+        if (gs.msClientId.empty()) ImGui::BeginDisabled();
+        if (accent_button(tr("Sign in with Microsoft"), ImVec2(220, 34))) start_ms_login();
+        if (gs.msClientId.empty()) ImGui::EndDisabled();
+      } else {
+        std::lock_guard<std::mutex> l(g_ms.m);
+        if (g_ms.haveCode) {
+          ImGui::Text("%s", tr("1.  Open"));
+          ImGui::SameLine();
+          ImGui::TextColored(col(pal::blue), "%s", g_ms.dc.verificationUri.c_str());
+          ImGui::SameLine();
+          if (ghost_button(tr("Open in browser"))) open_url(g_ms.dc.verificationUri);
+          ImGui::Text("%s", tr("2.  Enter this code:"));
+          ImGui::SameLine();
+          ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.5f);
+          ImGui::TextColored(col(pal::accent), "%s", g_ms.dc.userCode.c_str());
+          ImGui::PopFont();
+          ImGui::SameLine();
+          if (ghost_button(tr("Copy"))) ImGui::SetClipboardText(g_ms.dc.userCode.c_str());
+          ImGui::TextDisabled("%s", tr("Waiting for you to finish signing in..."));
+        } else ImGui::TextDisabled("%s", tr("Contacting Microsoft..."));
+        if (ghost_button(tr("Cancel"))) g_ms.cancel = true;
+      }
+      section(tr("Offline account"));
+      ImGui::SetNextItemWidth(300);
+      ImGui::InputTextWithHint("##woff", tr("Nickname (3-16: letters, digits, _)"), &g_newOffline);
+      ImGui::SameLine();
+      bool valid = AccountStore::valid_offline_name(g_newOffline);
+      if (!valid) ImGui::BeginDisabled();
+      if (accent_button(tr("Add"), ImVec2(70, 0))) {
+        std::string id = accounts().add_offline(g_newOffline);
+        if (!id.empty()) { gs.selectedAccount = id; g_settingsDirty = true; g_newOffline.clear(); }
+      }
+      if (!valid) ImGui::EndDisabled();
+      if (!g_newOffline.empty() && !valid) ImGui::TextColored(col(pal::warn), "%s", tr("Name must be 3-16 characters: letters, digits or underscore."));
+      break;
+    }
+    case 2: {
+      ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.6f);
+      ImGui::TextUnformatted(tr("Bring your instances"));
+      ImGui::PopFont();
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + W);
+      ImGui::TextDisabled("%s", tr("We found instances from other launchers. Pick the ones to copy over; the originals stay untouched."));
+      ImGui::PopTextWrapPos();
+      ImGui::Spacing();
+      draw_ext_list(210);
+      break;
+    }
+    default: {
+      ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.6f);
+      ImGui::TextUnformatted(tr("You're all set"));
+      ImGui::PopFont();
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + W);
+      ImGui::TextDisabled("%s", instances().all().empty() ? tr("Create your first instance: pick a Minecraft version and, if you like, a mod loader. Mods and modpacks can be added from inside it.")
+                                                          : tr("Your instances are in the list. Select one and press Launch; the game files download on the first start."));
+      ImGui::PopTextWrapPos();
+      ImGui::Spacing();
+      if (accounts().all().empty()) ImGui::TextColored(col(pal::warn), "%s", tr("No account yet. You can add one later on the Accounts page."));
+      break;
+    }
+  }
+
+  ImGui::Dummy(ImVec2(0, 14));
+  ImGui::Separator();
+  ImGui::Dummy(ImVec2(0, 8));
+  const float bw = 120.f;
+  if (g_welcome.step == 0) { if (ghost_button(tr("Skip"), ImVec2(bw, 0))) finish_welcome(false); }
+  else if (ghost_button(tr("Back"), ImVec2(bw, 0))) back = true;
+  ImGui::SameLine();
+  float rx = ImGui::GetContentRegionMax().x - bw * (g_welcome.step == kSteps - 1 ? 1.6f : 1.f);
+  if (rx > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(rx);
+  if (g_welcome.step == kSteps - 1) {
+    bool have = !instances().all().empty();
+    if (accent_button(have ? tr("Finish") : tr("Create instance"), ImVec2(bw * 1.6f, 0))) finish_welcome(!have);
+  } else if (kind == 2) {
+    bool any = ext_selected_count() > 0;
+    if (accent_button(any ? tr("Import") : tr("Skip for now"), ImVec2(bw, 0))) { if (any) ext_import_selected(); next = true; }
+  } else if (accent_button(kind == 1 && accounts().all().empty() ? tr("Skip for now") : tr("Next"), ImVec2(bw, 0))) next = true;
+  if (next) g_welcome.step++;
+  if (back) g_welcome.step--;
+  ImGui::EndPopup();
+}
+
 void frame() {
   account_time_update();
   update_discord_presence();
@@ -4311,6 +4604,8 @@ void frame() {
   ImGui::PopStyleColor();
   draw_status_bar();
   ImGui::EndChild();
+  draw_welcome();
+  draw_ext_popup();
   draw_new_instance_popup();
   ImGui::End();
 

@@ -48,6 +48,7 @@ struct GlobalSettings {
   bool animations = true;       // hover / page / theme transitions
   std::string selectedAccount;
   std::string lastInstance;
+  bool firstRunDone = false;      // the welcome wizard was shown (or the user already had data)
 
   json to_json() const;
   static GlobalSettings from_json(const json& j);

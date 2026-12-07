@@ -9,6 +9,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <wincrypt.h>
+#else
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 namespace ftl {
@@ -215,29 +220,119 @@ static std::string random_bytes(size_t n) {
   return o;
 }
 
-// Key file next to the data. Created on first use; if it cannot be created or read, returns "".
-static std::string file_key() {
-  static std::mutex m;
-  static std::string cachedFor, cached;
-  std::lock_guard<std::mutex> l(m);
-  fs::path f = paths().root / ".secret.key";
-  if (cachedFor == f.string() && !cached.empty()) return cached;
-  std::string key;
-  std::error_code ec;
-  if (fs::exists(f, ec)) {
-    read_file(f, key);
-    if (key.size() != 32) key.clear();
+// ---- OS keystore (Linux: Secret Service via `secret-tool`, macOS: Keychain via `security`) ----
+// The 32-byte master key lives in the keystore when one is usable; otherwise in <data>/.secret.key (0600).
+// Runs a command, feeds it `input` on stdin and captures stdout. False if it cannot run or exits non-zero.
+static bool run_capture(const std::vector<std::string>& args, const std::string& input, std::string& out) {
+  out.clear();
+  int in[2], op[2];
+  if (pipe(in) != 0) return false;
+  if (pipe(op) != 0) { close(in[0]); close(in[1]); return false; }
+  std::vector<char*> argv;
+  for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+  argv.push_back(nullptr);
+  pid_t pid = fork();
+  if (pid < 0) { close(in[0]); close(in[1]); close(op[0]); close(op[1]); return false; }
+  if (pid == 0) {
+    dup2(in[0], 0); dup2(op[1], 1);
+    int dn = open("/dev/null", O_WRONLY);
+    if (dn >= 0) dup2(dn, 2);
+    close(in[0]); close(in[1]); close(op[0]); close(op[1]);
+    execvp(argv[0], argv.data());
+    _exit(127);
   }
-  if (key.empty()) {
-    key = random_bytes(32);
+  close(in[0]); close(op[1]);
+  signal(SIGPIPE, SIG_IGN);
+  size_t off = 0;
+  while (off < input.size()) { ssize_t n = write(in[1], input.data() + off, input.size() - off); if (n <= 0) break; off += (size_t)n; }
+  close(in[1]);
+  char buf[512];
+  ssize_t n;
+  while ((n = read(op[0], buf, sizeof buf)) > 0 && out.size() < 4096) out.append(buf, (size_t)n);
+  close(op[0]);
+  int st = 0;
+  waitpid(pid, &st, 0);
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+static std::string to_hex(const std::string& b) {
+  static const char* h = "0123456789abcdef";
+  std::string o;
+  for (unsigned char c : b) { o += h[c >> 4]; o += h[c & 15]; }
+  return o;
+}
+static bool from_hex(const std::string& t, std::string& out) {
+  out.clear();
+  if (t.size() != 64) return false;
+  auto v = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+  for (size_t i = 0; i < t.size(); i += 2) { int a = v(t[i]), b = v(t[i + 1]); if (a < 0 || b < 0) return false; out.push_back((char)(a * 16 + b)); }
+  return true;
+}
+
+static bool keystore_disabled() { const char* e = getenv("LUMEX_NO_KEYSTORE"); return e && *e && *e != '0'; }
+
+static bool keystore_get(std::string& key) {
+  if (keystore_disabled()) return false;
+  std::string out;
+#ifdef __APPLE__
+  bool ok = run_capture({"security", "find-generic-password", "-s", "lumex-launcher", "-a", "master-key", "-w"}, "", out);
+#else
+  bool ok = run_capture({"secret-tool", "lookup", "service", "lumex-launcher", "account", "master-key"}, "", out);
+#endif
+  if (!ok) return false;
+  while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
+  return from_hex(out, key);
+}
+
+static bool keystore_put(const std::string& key) {
+  if (keystore_disabled()) return false;
+  std::string out;
+  std::string hex = to_hex(key);
+#ifdef __APPLE__
+  // `security` only takes the secret as an argument; it is visible in `ps` for a split second, once per install.
+  return run_capture({"security", "add-generic-password", "-U", "-s", "lumex-launcher", "-a", "master-key", "-w", hex}, "", out);
+#else
+  return run_capture({"secret-tool", "store", "--label=Lumex Launcher", "service", "lumex-launcher", "account", "master-key"}, hex, out);
+#endif
+}
+
+static std::mutex g_keyMutex;
+static std::string g_keyCache, g_keyCacheFor;
+static bool g_keyInStore = false;
+
+void secret_reset_cache() { std::lock_guard<std::mutex> l(g_keyMutex); g_keyCache.clear(); g_keyCacheFor.clear(); g_keyInStore = false; }
+
+// Master key: OS keystore first (an old key file is moved in there), key file as the fallback. "" if neither works.
+static std::string master_key() {
+  std::lock_guard<std::mutex> l(g_keyMutex);
+  fs::path f = paths().root / ".secret.key";
+  if (g_keyCacheFor == f.string() && !g_keyCache.empty()) return g_keyCache;
+  std::string key, fileKey;
+  std::error_code ec;
+  if (fs::exists(f, ec)) { read_file(f, fileKey); if (fileKey.size() != 32) fileKey.clear(); }
+  bool inStore = keystore_get(key);
+  if (!inStore) {
+    key = fileKey.empty() ? random_bytes(32) : fileKey;
+    if (keystore_put(key)) {
+      std::string check;
+      inStore = keystore_get(check) && check == key;   // only trust the keystore once the key reads back
+    }
+  }
+  if (inStore) {
+    if (!fileKey.empty() && fileKey != key) { /* different key on disk: leave it, old tokens may still need it */ }
+    else if (!fileKey.empty()) fs::remove(f, ec);      // moved: the plain key file is no longer needed
+  } else if (fileKey.empty()) {
     fs::create_directories(f.parent_path(), ec);
     if (!write_file(f, key)) return "";
     fs::permissions(f, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, ec);
   }
-  cachedFor = f.string();
-  cached = key;
+  g_keyCacheFor = f.string(); g_keyCache = key; g_keyInStore = inStore;
   return key;
 }
+#endif
+
+#ifdef _WIN32
+void secret_reset_cache() {}
 #endif
 
 std::string secret_protect(const std::string& plain) {
@@ -249,12 +344,13 @@ std::string secret_protect(const std::string& plain) {
   LocalFree(out.pbData);
   return std::string(kPrefix) + "dpapi:" + base64_encode(blob);
 #else
-  std::string key = file_key();
+  std::string key = master_key();
   if (key.empty()) return plain;
   std::string nonce = random_bytes(12);
   std::string sealed = chacha20poly1305_seal(key, nonce, "lumex-token", plain);
   if (sealed.empty()) return plain;
-  return std::string(kPrefix) + "key:" + base64_encode(nonce + sealed);
+  bool inStore; { std::lock_guard<std::mutex> l(g_keyMutex); inStore = g_keyInStore; }
+  return std::string(kPrefix) + (inStore ? "kc:" : "key:") + base64_encode(nonce + sealed);
 #endif
 }
 
@@ -278,9 +374,9 @@ bool secret_unprotect(const std::string& stored, std::string& plain) {
     return false;
 #endif
   }
-  if (method == "key") {
+  if (method == "key" || method == "kc") {
 #ifndef _WIN32
-    std::string key = file_key();
+    std::string key = master_key();
     if (key.size() != 32 || blob.size() < 12 + 16) return false;
     return chacha20poly1305_open(key, blob.substr(0, 12), "lumex-token", blob.substr(12), plain);
 #else

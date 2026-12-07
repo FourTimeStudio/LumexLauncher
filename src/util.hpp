@@ -32,7 +32,7 @@ constexpr const char* kAppName = "LumexLauncher";
 constexpr const char* kOldAppName = "FTLauncher";  // data folder used before the rename (migrated on start)
 // Public Azure app (client) id; not a secret.
 constexpr const char* kDefaultMsClientId = "cb8a51d2-8935-4eeb-8484-cb15108c50bf";
-constexpr const char* kAppVersion = "0.1.4";
+constexpr const char* kAppVersion = "0.1.0";
 
 // ---------- strings ----------
 std::string lower(std::string s);
@@ -64,6 +64,9 @@ std::string os_name();    // "linux" | "windows" | "osx"
 std::string os_arch();    // "x64" | "aarch64" | "x86"
 char cp_sep();            // ':' or ';'
 void open_url(const std::string& url);
+// Turns raw errors ("network error for https://...: Could not resolve host", "HTTP 429 from ...") into one short
+// sentence for the user. Returns "" when the text is not a recognised network error (show it as it is then).
+std::string friendly_network_error(const std::string& raw);
 fs::path default_data_root();
 // Portable mode: a file "portable.txt" next to the program means "keep all data in <program folder>/data".
 // Returns that folder, or an empty path when portable mode is not requested.

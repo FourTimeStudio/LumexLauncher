@@ -303,6 +303,24 @@ static fs::path data_root_for(const char* app) {
   return fs::path(".") / app;
 #endif
 }
+std::string friendly_network_error(const std::string& raw) {
+  std::string l = lower(raw);
+  auto has = [&](const char* s) { return l.find(s) != std::string::npos; };
+  if (starts_with(l, "http ")) {
+    int code = atoi(raw.c_str() + 5);
+    if (code == 429) return "The site is limiting requests. Wait a minute and try again.";
+    if (code == 401 || code == 403) return "The site refused the request (access denied).";
+    if (code == 404) return "Not found on the site.";
+    if (code >= 500 && code < 600) return "The site has a problem right now. Try again later.";
+    return "";
+  }
+  if (!starts_with(l, "network error")) return "";
+  if (has("resolve")) return "Could not find the server. Check your internet connection.";
+  if (has("timed out") || has("timeout")) return "The server took too long to answer. Try again.";
+  if (has("ssl") || has("certificate") || has("tls")) return "A secure connection could not be made. Check the date and time on this computer.";
+  return "Could not reach the server. Check your internet connection and try again.";
+}
+
 fs::path portable_root(const fs::path& exeDir) {
   std::error_code ec;
   if (exeDir.empty() || !fs::exists(exeDir / "portable.txt", ec)) return {};

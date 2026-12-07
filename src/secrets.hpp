@@ -2,7 +2,9 @@
 // Copyright (C) 2026 FourTimeStudio
 // Encryption of login tokens at rest.
 //   Windows:       DPAPI (bound to your Windows user account, nothing stored by us).
-//   Linux / macOS: ChaCha20-Poly1305 with a random key kept in <data>/.secret.key (mode 0600).
+//   Linux / macOS: ChaCha20-Poly1305 with a random master key. The key is kept in the OS keystore when there is one
+//                  (Secret Service through `secret-tool` on Linux, Keychain on macOS), otherwise in <data>/.secret.key (0600);
+//                  a key file left by an older version is moved into the keystore automatically.
 //                  This stops tokens leaking through accounts.json alone (backups, sync folders, screenshots,
 //                  sharing the data folder without the key), but not malware running as the same user.
 #pragma once
@@ -18,6 +20,8 @@ std::string secret_protect(const std::string& plain);
 // False for damaged data or a value encrypted on another machine / user.
 bool secret_unprotect(const std::string& stored, std::string& plain);
 bool secret_is_protected(const std::string& stored);
+// Forgets the cached master key (tests).
+void secret_reset_cache();
 
 // exposed for tests
 std::string base64_encode(const std::string& data);

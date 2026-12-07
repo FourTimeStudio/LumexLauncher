@@ -136,6 +136,43 @@ jobs:
           }
           Remove-Item $pfx -Force
 
+      # Windows installer (per-user, Inno Setup). Built from the same files as the zip.
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path src/util.hpp -Pattern 'kAppVersion = "([^"]+)"').Matches[0].Groups[1].Value
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = Get-Item "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc.Source "/DAppVersion=$ver" "/DSourceDir=$PWD\build\Release" "/DOutDir=$PWD\installer" windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - name: Sign Windows installer (optional)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          CERT_PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:CERT_B64)) { Write-Host "No signing certificate configured - skipping."; exit 0 }
+          $pfx = Join-Path $env:RUNNER_TEMP "codesign-setup.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found" }
+          & $signtool.FullName sign /f $pfx /p $env:CERT_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /d "Lumex Launcher Setup" "installer\Lumex-Launcher-Setup-x64.exe"
+          if ($LASTEXITCODE -ne 0) { throw "signing failed" }
+          Remove-Item $pfx -Force
+
+      - name: Upload Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumex-windows-installer
+          path: installer/Lumex-Launcher-Setup-x64.exe
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -238,6 +275,10 @@ jobs:
             chmod +x release_assets/Lumex-Launcher-x86_64.AppImage
           fi
 
+          if [ -f "artifacts/lumex-windows-installer/Lumex-Launcher-Setup-x64.exe" ]; then
+            cp artifacts/lumex-windows-installer/Lumex-Launcher-Setup-x64.exe release_assets/
+          fi
+
           if [ -d "artifacts/lumex-windows" ]; then
             (cd artifacts/lumex-windows && zip -r ../../release_assets/lumex-windows-x64.zip .)
           fi
@@ -246,4 +287,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release_assets/*
-          generate_release_notes: true
+          generate_release_notes: true

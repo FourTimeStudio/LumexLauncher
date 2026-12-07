@@ -24,6 +24,7 @@
 #include "servers.hpp"
 #include "secrets.hpp"
 #include "discord.hpp"
+#include "extimport.hpp"
 #ifndef _WIN32
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -1117,6 +1118,56 @@ static void test_servers() {
   CHECK(!ping_server("127.0.0.1", 1, 500).ok);   // nothing listens there
 }
 
+#ifndef _WIN32
+static void test_keystore() {
+  fs::path tmp = fs::temp_directory_path() / ("ftl-test-ks-" + random_hex(4));
+  fs::path bin = tmp / "bin", root = tmp / "root", store = tmp / "store.txt";
+  fs::create_directories(bin); fs::create_directories(root);
+  // a stand-in for `secret-tool`: store reads the secret from stdin, lookup prints it
+  write_file(bin / "secret-tool", "#!/bin/sh\nF='" + store.string() + "'\ncase \"$1\" in\n  store) cat > \"$F\" ;;\n  lookup) [ -f \"$F\" ] && cat \"$F\" || exit 1 ;;\n  *) exit 2 ;;\nesac\n");
+  fs::permissions(bin / "secret-tool", fs::perms::owner_all);
+  std::string oldPath = getenv("PATH") ? getenv("PATH") : "";
+  Paths saved = paths();
+  paths().root = root;
+
+  // 1. no keystore: key file, "key" method
+  setenv("LUMEX_NO_KEYSTORE", "1", 1);
+  secret_reset_cache();
+  std::string a = secret_protect("token-A");
+  CHECK(starts_with(a, "enc1:key:"));
+  CHECK(fs::exists(root / ".secret.key"));
+  std::string fileKey; read_file(root / ".secret.key", fileKey);
+
+  // 2. keystore appears: the old key moves in, old tokens still open, new ones use "kc"
+  setenv("PATH", (bin.string() + ":" + oldPath).c_str(), 1);
+  unsetenv("LUMEX_NO_KEYSTORE");
+  secret_reset_cache();
+  std::string plain;
+  CHECK(secret_unprotect(a, plain) && plain == "token-A");
+  CHECK(!fs::exists(root / ".secret.key"));
+  CHECK(fs::exists(store));
+  std::string b = secret_protect("token-B");
+  CHECK(starts_with(b, "enc1:kc:"));
+  secret_reset_cache();
+  CHECK(secret_unprotect(b, plain) && plain == "token-B");
+  CHECK(secret_unprotect(a, plain) && plain == "token-A");
+
+  // 3. a fresh data folder with a keystore never writes a key file
+  fs::path root2 = tmp / "root2"; fs::create_directories(root2);
+  paths().root = root2;
+  secret_reset_cache();
+  std::string c = secret_protect("token-C");
+  CHECK(starts_with(c, "enc1:kc:") && !fs::exists(root2 / ".secret.key"));
+  CHECK(secret_unprotect(c, plain) && plain == "token-C");
+
+  setenv("LUMEX_NO_KEYSTORE", "1", 1);   // the other tests must not touch a real keyring
+  setenv("PATH", oldPath.c_str(), 1);
+  paths() = saved;
+  secret_reset_cache();
+  fs::remove_all(tmp);
+}
+#endif
+
 static void test_portable() {
   fs::path tmp = fs::temp_directory_path() / ("ftl-test-port-" + random_hex(4));
   fs::create_directories(tmp);
@@ -1124,6 +1175,59 @@ static void test_portable() {
   CHECK(portable_root(fs::path()).empty());
   write_file(tmp / "portable.txt", "");
   CHECK(portable_root(tmp) == tmp / "data");
+  fs::remove_all(tmp);
+}
+
+static void test_extimport() {
+  auto pv = [](const std::string& id, const std::string& inh = "") { return parse_version_id(id, inh); };
+  CHECK(pv("1.20.1").ok && pv("1.20.1").loader == Loader::Vanilla && pv("1.20.1").mc == "1.20.1");
+  CHECK(pv("24w14a").ok && pv("24w14a").mc == "24w14a");
+  CHECK(pv("1.21-pre2").ok);
+  ExtVersion f = pv("fabric-loader-0.15.7-1.20.1");
+  CHECK(f.ok && f.loader == Loader::Fabric && f.lv == "0.15.7" && f.mc == "1.20.1");
+  ExtVersion q = pv("quilt-loader-0.26.0-1.21.1");
+  CHECK(q.ok && q.loader == Loader::Quilt && q.lv == "0.26.0" && q.mc == "1.21.1");
+  ExtVersion fo = pv("1.20.1-forge-47.2.0");
+  CHECK(fo.ok && fo.loader == Loader::Forge && fo.lv == "47.2.0" && fo.mc == "1.20.1");
+  ExtVersion tl = pv("1.12.2-forge1.12.2-14.23.5.2860");
+  CHECK(tl.ok && tl.loader == Loader::Forge && tl.lv == "14.23.5.2860" && tl.mc == "1.12.2");
+  ExtVersion nf = pv("neoforge-21.1.172");
+  CHECK(nf.ok && nf.loader == Loader::NeoForge && nf.lv == "21.1.172" && nf.mc == "1.21.1");
+  CHECK(!pv("OptiFine_HD_U_G9").ok);
+  CHECK(pv("My Pack", "1.19.2").ok && pv("My Pack", "1.19.2").mc == "1.19.2");
+
+  fs::path tmp = fs::temp_directory_path() / ("ftl-test-ext-" + random_hex(4));
+  fs::path mc = tmp / ".minecraft";
+  for (const char* id : {"1.20.1", "fabric-loader-0.15.7-1.20.1", "junk"}) {
+    fs::create_directories(mc / "versions" / id);
+    write_file(mc / "versions" / id / (std::string(id) + ".json"), "{}");
+  }
+  fs::create_directories(mc / "mods"); write_file(mc / "mods" / "a.jar", "x");
+  fs::create_directories(mc / "saves" / "W1"); write_file(mc / "saves" / "W1" / "level.dat", "y");
+  write_file(mc / "options.txt", "lang:ru_ru\n");
+  auto cands = scan_minecraft_dir(mc);
+  CHECK_EQ(cands.size(), (size_t)2);
+
+  fs::path inst = tmp / "inst" / "Cool";
+  fs::create_directories(inst / "minecraft" / "mods");
+  write_file(inst / "minecraft" / "mods" / "b.jar", "z");
+  write_file(inst / "instance.cfg", "InstanceType=OneSix\nname=Cool Pack\n");
+  write_file(inst / "mmc-pack.json", R"({"components":[{"uid":"net.minecraft","version":"1.19.2"},{"uid":"net.minecraftforge","version":"43.2.0"}],"formatVersion":1})");
+  auto m = scan_mmc_instances(tmp / "inst", "Prism Launcher");
+  CHECK_EQ(m.size(), (size_t)1);
+  if (m.size() == 1) CHECK(m[0].name == "Cool Pack" && m[0].loader == Loader::Forge && m[0].loaderVersion == "43.2.0" && m[0].mcVersion == "1.19.2");
+
+  // vanilla entry of a shared root: no mods; modded entry: mods + saves
+  fs::path d1 = tmp / "d1", d2 = tmp / "d2";
+  for (auto& c : cands) {
+    if (c.loader == Loader::Vanilla) copy_external(c, d1, ExtCopyOptions{true});
+    else copy_external(c, d2, ExtCopyOptions{false});
+  }
+  CHECK(!fs::exists(d1 / "mods" / "a.jar"));
+  CHECK(fs::exists(d1 / "saves" / "W1" / "level.dat") && fs::exists(d1 / "options.txt"));
+  CHECK(fs::exists(d2 / "mods" / "a.jar") && !fs::exists(d2 / "saves"));
+  if (m.size() == 1) { fs::path d3 = tmp / "d3"; copy_external(m[0], d3, ExtCopyOptions{true}); CHECK(fs::exists(d3 / "mods" / "b.jar")); }
+  CHECK(!detect_external(tmp / ".minecraft").empty());   // user-chosen folder
   fs::remove_all(tmp);
 }
 
@@ -1310,7 +1414,23 @@ static void test_discord() {
 #endif
 }
 
+static void test_friendly_errors() {
+  CHECK(friendly_network_error("network error for https://x/y: Could not resolve host: x").find("Could not find") == 0);
+  CHECK(friendly_network_error("network error for https://x: Operation timed out after 10000 milliseconds").find("too long") != std::string::npos);
+  CHECK(friendly_network_error("network error for https://x: SSL connect error").find("secure") != std::string::npos);
+  CHECK(friendly_network_error("network error for https://x: Failure when receiving data from the peer").find("Could not reach") == 0);
+  CHECK(friendly_network_error("HTTP 429 from https://x").find("limiting") != std::string::npos);
+  CHECK(friendly_network_error("HTTP 503 from https://x").find("problem") != std::string::npos);
+  CHECK(friendly_network_error("HTTP 404 from https://x") == "Not found on the site.");
+  CHECK(friendly_network_error("HTTP 302 from https://x").empty());
+  CHECK(friendly_network_error("download failed: disk full").empty());
+  CHECK(friendly_network_error("").empty());
+}
+
 int main() {
+#ifndef _WIN32
+  setenv("LUMEX_NO_KEYSTORE", "1", 1);   // never touch a real keyring from tests
+#endif
   test_strings_hash();
   test_rules_libs();
   test_launch_build();
@@ -1343,8 +1463,13 @@ int main() {
   test_packfiles();
   test_servers();
   test_portable();
+  test_extimport();
   test_secrets();
+#ifndef _WIN32
+  test_keystore();
+#endif
   test_discord();
+  test_friendly_errors();
   test_appimage_update();
   std::cout << (checks - failures) << "/" << checks << " checks passed\n";
   return failures ? 1 : 0;

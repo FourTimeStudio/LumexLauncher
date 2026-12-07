@@ -24,4 +24,8 @@ std::string find_instance_id(const std::string& idOrName);
 // (message box on Windows, stderr elsewhere) and logged to <root>/last-launch.log.
 int run_headless_launch(const HeadlessArgs& a);
 
+// Creates a desktop shortcut that launches the instance without the launcher window
+// (.lnk on Windows, .desktop elsewhere). Returns the shortcut path, or "" and fills err.
+std::string create_desktop_shortcut(const std::string& instanceId, const std::string& displayName, std::string* err);
+
 }  // namespace ftl

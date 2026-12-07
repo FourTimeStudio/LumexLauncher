@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(LumexLauncher VERSION 0.1.4 LANGUAGES CXX)
+project(LumexLauncher VERSION 0.1.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(MSVC)
@@ -28,11 +28,11 @@ endif()
 add_library(lumcore STATIC
   src/util.cpp src/http.cpp src/archive.cpp src/settings.cpp src/instance.cpp
   src/java.cpp src/mojang.cpp src/loaders.cpp src/process.cpp src/launch.cpp
-  src/auth.cpp src/skin.cpp src/mods.cpp src/image.cpp src/iconcache.cpp src/modpack.cpp src/worlds.cpp src/i18n.cpp src/crash.cpp src/updater.cpp src/theme.cpp src/headless.cpp src/packs.cpp src/packfiles.cpp src/servers.cpp src/secrets.cpp src/discord.cpp)
+  src/auth.cpp src/skin.cpp src/mods.cpp src/image.cpp src/iconcache.cpp src/modpack.cpp src/worlds.cpp src/i18n.cpp src/crash.cpp src/updater.cpp src/theme.cpp src/headless.cpp src/packs.cpp src/packfiles.cpp src/servers.cpp src/secrets.cpp src/discord.cpp src/extimport.cpp)
 target_include_directories(lumcore PUBLIC src third_party third_party/nlohmann)
 target_link_libraries(lumcore PUBLIC CURL::libcurl ZLIB::ZLIB Threads::Threads)
 if(WIN32)
-  target_link_libraries(lumcore PUBLIC shell32 ws2_32 crypt32)
+  target_link_libraries(lumcore PUBLIC shell32 ole32 uuid ws2_32 crypt32)
 endif()
 
 if(TARGET WebP::webp)

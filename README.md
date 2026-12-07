@@ -27,7 +27,8 @@
 - **Crash notice and launch hooks**: wrapper command (for example `gamemoderun`), pre-launch and post-exit commands, environment variables.
 - **Self-update**: checks GitHub Releases on start, shows the release notes and updates itself in place after one click (can be turned off in Settings).
 - **Looks**: dark and light themes, smooth animations that can be switched off, UI scale.
-- **Languages**: English and other languages I will add it in the future
+- **Languages**: English and Russian built in; translations are plain JSON files in `lang/` (see TRANSLATING.md).
+- **Small and quick**: one native executable, software-rendered skin viewer, starts instantly.
 
 Status: tested on Windows and Linux. macOS should build but has not been tested. The project is young, so expect rough edges and please report them.
 
@@ -51,9 +52,13 @@ ctest --test-dir build          # offline unit tests (opt-in, see below)
 
 Unit tests are not built by default, so a normal build contains only the launcher and the CLI. Configure with `-DLUMEX_BUILD_TESTS=ON` to build `lum-tests`, then run `ctest --test-dir build` (add `-C Debug` when using a multi-config generator such as Visual Studio).
 
-On Windows use [vcpkg](https://vcpkg.io) (`curl zlib glfw3`) with Visual Studio or Ninja and the same CMake commands. The `lang/` and `assets/` folders are copied next to the executable by the build; keep them there when you move it.
+On Windows, the easiest way is `Lumex-Launcher-Setup-x64.exe` from the Releases page: it installs for the current user (no administrator rights, Start menu entry, optional desktop icon, normal uninstall) and your data stays in `%APPDATA%` when you uninstall. The `.zip` is the portable alternative.
+
+To build it yourself on Windows, use [vcpkg](https://vcpkg.io) (`curl zlib glfw3`) with Visual Studio or Ninja and the same CMake commands. The `lang/` and `assets/` folders are copied next to the executable by the build; keep them there when you move it.
 
 Your data (instances, accounts, settings) lives in `~/.local/share/LumexLauncher` on Linux and `%APPDATA%\LumexLauncher` on Windows. Use `--root DIR` to put it somewhere else.
+
+Login tokens are encrypted at rest. On Windows they are protected with DPAPI (tied to your Windows account). On Linux the encryption key is stored in the system keyring (Secret Service) when `secret-tool` is installed (package `libsecret-tools` / `libsecret`), on macOS in the Keychain; without a keyring it falls back to a `.secret.key` file (mode 0600) in the data folder, and a key file from an older version is moved into the keyring automatically.
 
 ### Optional build settings
 
@@ -67,16 +72,15 @@ Your data (instances, accounts, settings) lives in `~/.local/share/LumexLauncher
 - **Microsoft sign-in**: works out of the box with the Lumex application ID. If you fork the project, register your own app in the Azure portal (personal accounts, public client flow allowed), request Minecraft API access at <https://aka.ms/AppRegInfo>, and put its ID in *Settings, Services*.
 - **CurseForge**: the CurseForge API needs a free key from <https://console.curseforge.com>. Paste it in *Settings, Services*. Modrinth needs no key.
 
+## Releases and updates
+
+The launcher looks at the latest [GitHub release](../../releases) when it starts. If it is newer than the running version and has a package for your system, a dialog offers *Update and restart*: the package is downloaded, checked against the SHA-256 digest GitHub publishes, and its files replace the old ones (the running executable is renamed to `.old` and removed on the next start). If the folder is not writable, the dialog only links to the release page.
+
+For maintainers: bump `kAppVersion` in `src/util.hpp` and `VERSION` in `CMakeLists.txt`, then push a tag such as `v0.2.0`. The workflow refuses to publish when the tag and `kAppVersion` differ, and attaches `Lumex-Launcher-Setup-x64.exe` (the Windows installer), `lumex-windows-x64.zip`, `lumex-linux-x86_64.tar.gz` and `lumex-macos.tar.gz`. These exact names are what the updater looks for. Pre-releases and drafts are never offered.
+
 ## Contributing
 
 Pull requests are welcome. Please keep changes focused, run `ctest` (configure with `-DLUMEX_BUILD_TESTS=ON`) before sending, and keep the interface text translatable: wrap visible strings in `tr("...")` and run `python3 tools/extract_strings.py` to refresh `lang/en.json`. Translations are plain JSON, see [TRANSLATING.md](TRANSLATING.md).
-
-## Support the Project
-
-Lumex Launcher is free and open-source software developed independently. If you find it useful and want to support further development, any contribution is greatly appreciated:
-
-* **TON:** `UQBiGKMRU7AsEhwchcmRs9xvkaEnBNbIGXA3fS2EhtLQUiJ8`
-* **Litecoin (LTC):** `ltc1qxmt9y0uyrj8tcyqjdanrzat0mtxsrranv7xzv6`
 
 ## License
 
