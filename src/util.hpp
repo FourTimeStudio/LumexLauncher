@@ -32,7 +32,7 @@ constexpr const char* kAppName = "LumexLauncher";
 constexpr const char* kOldAppName = "FTLauncher";  // data folder used before the rename (migrated on start)
 // Public Azure app (client) id; not a secret.
 constexpr const char* kDefaultMsClientId = "cb8a51d2-8935-4eeb-8484-cb15108c50bf";
-constexpr const char* kAppVersion = "0.1.0";
+constexpr const char* kAppVersion = "0.1.5";
 
 // ---------- strings ----------
 std::string lower(std::string s);
