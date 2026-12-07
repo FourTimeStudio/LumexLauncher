@@ -84,7 +84,7 @@ struct Splash {
   void start() {
     th = std::thread([this] {
       WNDCLASSW wc{}; wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"LumexSplash";
-      wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
+      wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); wc.hIcon = LoadIconW(wc.hInstance, MAKEINTRESOURCEW(1));
       RegisterClassW(&wc);
       int w = 360, h = 96;
       int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
